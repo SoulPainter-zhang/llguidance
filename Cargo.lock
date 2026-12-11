@@ -569,8 +569,6 @@ dependencies = [
 [[package]]
 name = "derivre"
 version = "0.3.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a4fbc4bbc70b71fbf8f4d9270006e8b238b91c6179f8aad06b6d25589494347"
 dependencies = [
  "ahash",
  "anyhow",
@@ -578,6 +576,7 @@ dependencies = [
  "bytemuck_derive",
  "hashbrown 0.17.1",
  "regex-syntax",
+ "serde",
  "strum",
 ]
 
@@ -1442,10 +1441,28 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "llguidance",
+ "llguidance_scheme3",
  "pyo3",
  "rayon",
  "serde",
  "serde_json",
+ "toktrie_hf_tokenizers",
+ "toktrie_tiktoken",
+]
+
+[[package]]
+name = "llguidance_scheme3"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "fancy-regex 0.13.0",
+ "llguidance",
+ "rand",
+ "serde",
+ "serde_json",
+ "tokenizers",
+ "toktrie",
  "toktrie_hf_tokenizers",
  "toktrie_tiktoken",
 ]

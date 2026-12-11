@@ -2,6 +2,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 use anyhow::{ensure, Result};
 use derivre::{HashMap, HashSet, RegexBuilder};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     derivre::Regex,
@@ -10,6 +11,43 @@ use crate::{
 };
 
 use super::parser::ITEM_TRACE;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlicedBiasComputerWire {
+    pub regexes: Vec<String>,
+    pub root: SlicedBiasNodeWire,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlicedBiasNodeWire {
+    pub idx: u32,
+    pub mask_len: u32,
+    pub mask_words: Vec<u32>,
+    pub children: Vec<SlicedBiasNodeWire>,
+}
+
+fn export_mask(mask: &SimpleVob) -> (u32, Vec<u32>) {
+    (
+        mask.len() as u32,
+        mask.as_slice()[..mask.len().div_ceil(32)].to_vec(),
+    )
+}
+
+fn import_mask(len: u32, words: Vec<u32>, vocab_size: usize) -> Result<SimpleVob> {
+    let len = len as usize;
+    ensure!(
+        len == vocab_size,
+        "slicer mask length {len} differs from tokenizer vocabulary {vocab_size}"
+    );
+    ensure!(
+        words.len() == len.div_ceil(32),
+        "invalid slicer mask word count: len={len} words={}",
+        words.len()
+    );
+    Ok(SimpleVob::from_words(words, len))
+}
 
 struct TokenizerSlice {
     idx: usize,
@@ -70,6 +108,48 @@ impl TokenizerSlice {
         Ok(TokenizerSlice {
             idx: node.value,
             regex,
+            trie_without_child,
+            trie_without_children,
+            trie_with_children,
+            mask_with_children,
+            mask_trimmed,
+            children,
+        })
+    }
+
+    fn export_wire(&self) -> SlicedBiasNodeWire {
+        let (mask_len, mask_words) = export_mask(&self.mask_with_children);
+        SlicedBiasNodeWire {
+            idx: self.idx as u32,
+            mask_len,
+            mask_words,
+            children: self.children.iter().map(Self::export_wire).collect(),
+        }
+    }
+
+    fn from_wire(node: &SlicedBiasNodeWire, trie: &TokTrie, regexes: &[String]) -> Result<Self> {
+        let idx = node.idx as usize;
+        ensure!(idx < regexes.len(), "slicer regex index out of range");
+        let mask_with_children =
+            import_mask(node.mask_len, node.mask_words.clone(), trie.vocab_size())?;
+        let trie_with_children = trie.filter(&mask_with_children);
+        let mut children = vec![];
+        let mut mask_without_children = mask_with_children.clone();
+        let mut trie_without_child = vec![];
+        for child in &node.children {
+            let child = Self::from_wire(child, trie, regexes)?;
+            let mut m = mask_with_children.clone();
+            m.sub(&child.mask_with_children);
+            trie_without_child.push(trie_with_children.filter(&m));
+            mask_without_children.sub(&child.mask_with_children);
+            children.push(child);
+        }
+        let trie_without_children = trie.filter(&mask_without_children);
+        let mut mask_trimmed = mask_with_children.clone();
+        mask_trimmed.trim_trailing_zeros();
+        Ok(Self {
+            idx,
+            regex: regexes[idx].clone(),
             trie_without_child,
             trie_without_children,
             trie_with_children,
@@ -175,7 +255,7 @@ impl TokenizerSlice {
 pub struct SlicedBiasComputer {
     top_slice: Arc<TokenizerSlice>,
     slice_regexes: Vec<String>,
-    tok_env: TokEnv,
+    trie: Arc<TokTrie>,
 }
 
 const DEBUG: bool = ITEM_TRACE;
@@ -304,10 +384,13 @@ impl SlicedBiasComputer {
     }
 
     pub fn new(tok_env: &TokEnv, regexes: &[String]) -> Result<Self> {
+        Self::new_with_trie(Arc::new(tok_env.tok_trie().clone()), regexes)
+    }
+
+    pub fn new_with_trie(trie: Arc<TokTrie>, regexes: &[String]) -> Result<Self> {
         let slice_regexes = regexes.to_vec();
         let mut regexes = regexes.to_vec();
         regexes.push("".to_string());
-
         let roots = {
             let mut edges = HashSet::default();
             let max_fuel = 100_000;
@@ -319,25 +402,42 @@ impl SlicedBiasComputer {
                             || builder.is_contained_in(&regexes[i], &regexes[j], max_fuel)?)
                     {
                         edges.insert((i, j));
-                        // println!("edge {} {:?} ⊆ {} {:?}", i, regexes[i], j, regexes[j]);
                     }
                 }
             }
             topological_sort(regexes.len(), &edges)
         };
         ensure!(roots.len() == 1, "expected only one top-slice");
-
-        let root = TokenizerSlice::from_topo_node(&roots[0], tok_env.tok_trie(), &regexes)?;
-
+        let root = TokenizerSlice::from_topo_node(&roots[0], &trie, &regexes)?;
         let r = SlicedBiasComputer {
             top_slice: Arc::new(root),
-            tok_env: tok_env.clone(),
+            trie,
             slice_regexes,
         };
-
-        debug!("slicer:\n{}", r.stats(false));
-
+        debug!(
+            "slicer:
+{}",
+            r.stats(false)
+        );
         Ok(r)
+    }
+
+    pub fn export_wire(&self) -> SlicedBiasComputerWire {
+        SlicedBiasComputerWire {
+            regexes: self.slice_regexes.clone(),
+            root: self.top_slice.export_wire(),
+        }
+    }
+
+    pub fn from_wire(trie: Arc<TokTrie>, wire: &SlicedBiasComputerWire) -> Result<Self> {
+        let mut regexes = wire.regexes.clone();
+        regexes.push(String::new());
+        let root = TokenizerSlice::from_wire(&wire.root, &trie, &regexes)?;
+        Ok(Self {
+            top_slice: Arc::new(root),
+            trie,
+            slice_regexes: wire.regexes.clone(),
+        })
     }
 
     pub fn stats(&self, include_tokens: bool) -> String {
@@ -402,6 +502,6 @@ impl BiasComputer for SlicedBiasComputer {
     }
 
     fn trie(&self) -> &TokTrie {
-        self.tok_env.tok_trie()
+        &self.trie
     }
 }

@@ -800,11 +800,7 @@ impl RegexVec {
         if let Some(configs) = int_ranges {
             let mut bytes = [false; 256];
             for config in configs.values() {
-                for byte in b"0123456789-"
-                    .iter()
-                    .copied()
-                    .chain(config.separator.bytes())
-                {
+                for byte in config.lexer_bytes() {
                     bytes[byte as usize] = true;
                 }
             }

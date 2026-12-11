@@ -16,4 +16,4 @@ pub use grammar::{
     SymbolProps,
 };
 pub use parser::{BiasComputer, Parser, ParserError, ParserMetrics, ParserRecognizer, ParserStats};
-pub use slicer::SlicedBiasComputer;
+pub use slicer::{SlicedBiasComputer, SlicedBiasComputerWire};

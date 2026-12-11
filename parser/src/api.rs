@@ -25,6 +25,8 @@ pub struct TopLevelGrammar {
 #[derive(Clone)]
 pub enum GrammarInit {
     Serialized(TopLevelGrammar),
+    Prepared(crate::scheme3::PreparedInternalGrammar),
+
     Internal(Grammar, LexerSpec),
 }
 
@@ -73,6 +75,11 @@ pub struct LLGuidanceOptions {
     #[serde(default)]
     pub no_forcing: bool,
 
+    /// Native-AST compatibility: preserve model-selected tokenization even
+    /// where Scheme-3 internally enables no_forcing for direct token ranges.
+    #[serde(default)]
+    pub model_tokenization: bool,
+
     /// If set, the grammar will allow invalid utf8 byte sequences.
     /// Any Unicode regex will cause an error.
     /// This is very unlikely what you need.
@@ -91,6 +98,9 @@ impl LLGuidanceOptions {
     pub fn apply(&mut self, other: &LLGuidanceOptions) {
         if other.no_forcing {
             self.no_forcing = true;
+        }
+        if other.model_tokenization {
+            self.model_tokenization = true;
         }
         if other.allow_invalid_utf8 {
             self.allow_invalid_utf8 = true;
@@ -355,6 +365,13 @@ pub struct ParserLimits {
     /// errors.
     /// Default: true
     pub verbose_errors: bool,
+
+    /// Maximum paired states explored per direct token while collecting nested
+    /// forced-suffix tokenization. Default: 4096.
+    pub max_direct_tail_states: usize,
+
+    /// Maximum token depth of that bounded nested-tail exploration. Default: 16.
+    pub max_direct_tail_depth: usize,
 }
 
 impl Default for ParserLimits {
@@ -368,6 +385,8 @@ impl Default for ParserLimits {
             step_max_items: 50_000,        //
             precompute_large_lexemes: true,
             verbose_errors: true,
+            max_direct_tail_states: 4096,
+            max_direct_tail_depth: 16,
         }
     }
 }

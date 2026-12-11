@@ -149,11 +149,14 @@ impl GrammarInit {
         limits: ParserLimits,
     ) -> Result<(Grammar, LexerSpec)> {
         match self {
+            GrammarInit::Prepared(prepared) => Ok((prepared.grammar, prepared.lexer)),
             GrammarInit::Internal(g, l) => Ok((g, l)),
 
             GrammarInit::Serialized(input) => {
                 ensure!(!input.grammars.is_empty(), "empty grammars array");
-
+                let out_of_band = tok_env
+                    .as_ref()
+                    .is_some_and(|env| !env.tok_trie().uses_in_band_special_tokens());
                 let builder = GrammarBuilder::new(tok_env, limits.clone());
 
                 let ctx = CompileCtx {
@@ -162,7 +165,12 @@ impl GrammarInit {
                     grammar_roots: vec![(SymIdx::BOGUS, LexemeClass::ROOT); input.grammars.len()],
                 };
 
-                ctx.run(input)
+                let (grammar, lexer) = ctx.run(input)?;
+                if out_of_band {
+                    Ok((grammar, lexer.with_out_of_band_token_events()?))
+                } else {
+                    Ok((grammar, lexer))
+                }
             }
         }
     }

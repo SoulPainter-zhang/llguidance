@@ -352,3 +352,31 @@ fn test_sorted_tokens() {
     // "bat"(10) comes after "band"(12) because 't' > 'n' in byte order.
     // "cat"(15) comes after "card"(17) because 't' > 'r' in byte order.
 }
+
+#[test]
+fn oob_special_names_use_ids_and_raw_bytes() {
+    let words = vec![
+        b"a".to_vec(),
+        b"<|tool|>".to_vec(),
+        b"\xff<|legacy|>".to_vec(),
+    ];
+    let trie = toktrie::TokTrie::from(&toktrie::TokRxInfo::new(3, 1), &words)
+        .with_out_of_band_special_tokens(&[1, 2]);
+    assert_eq!(trie.get_special_token("<|tool|>"), Some(1));
+    assert_eq!(trie.get_special_token("<|legacy|>"), Some(2));
+    assert_eq!(trie.get_special_token("<|missing|>"), None);
+    assert!(!trie.uses_in_band_special_tokens());
+}
+
+#[test]
+fn legacy_special_name_lookup_is_unchanged() {
+    let words = vec![
+        b"a".to_vec(),
+        b"<|ordinary|>".to_vec(),
+        b"\xff<|legacy|>".to_vec(),
+    ];
+    let trie = toktrie::TokTrie::from(&toktrie::TokRxInfo::new(3, 2), &words);
+    assert_eq!(trie.get_special_token("<|legacy|>"), Some(2));
+    assert_eq!(trie.get_special_token("<|ordinary|>"), None);
+    assert!(trie.uses_in_band_special_tokens());
+}

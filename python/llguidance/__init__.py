@@ -1,26 +1,30 @@
+from importlib.metadata import version as _pkg_version
+
+from ._grammar_from import GrammarFormat, grammar_from
 from ._lib import (
-    LLTokenizer,
-    LLInterpreter,
     JsonCompiler,
     LarkCompiler,
-    RegexCompiler,
     LLExecutor,
+    LLInterpreter,
     LLMatcher,
     LLParserLimits,
-    regex_to_lark,
+    LLScheme3Env,
+    LLTokenizer,
+    RegexCompiler,
     get_version,
+    prepare_scheme3_grammar,
+    prepare_scheme3_grammar_tiktoken,
+    regex_to_lark,
 )
-from ._tokenizer import TokenizerWrapper
-from ._grammar_from import GrammarFormat, grammar_from
 from ._struct_tag import StructTag
-
-from importlib.metadata import version as _pkg_version
+from ._tokenizer import TokenizerWrapper
 
 __version__ = _pkg_version("llguidance")
 
 __all__ = [
     "LLTokenizer",
     "LLMatcher",
+    "LLScheme3Env",
     "LLInterpreter",
     "LLExecutor",
     "LLParserLimits",
@@ -33,5 +37,7 @@ __all__ = [
     "StructTag",
     "regex_to_lark",
     "get_version",
+    "prepare_scheme3_grammar",
+    "prepare_scheme3_grammar_tiktoken",
     "__version__",
 ]

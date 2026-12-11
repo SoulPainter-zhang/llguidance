@@ -243,6 +243,9 @@ impl GrammarBuilder {
         if options.no_forcing {
             self.regex.spec.no_forcing = true;
         }
+        if options.model_tokenization {
+            self.regex.spec.model_tokenization = true;
+        }
         if options.allow_initial_skip {
             self.regex.spec.allow_initial_skip = true;
         }

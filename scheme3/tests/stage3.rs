@@ -1,0 +1,259 @@
+use std::sync::Arc;
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use llguidance::{
+    api::{GrammarInit, TopLevelGrammar},
+    toktrie::{InferenceCapabilities, TokEnv, TokenId, TokenizerEnv},
+    Matcher, ParserFactory,
+};
+use llguidance_scheme3::{
+    canonical_payload_digest, permutation_commitment, BytePermutation, MixedArtifact,
+};
+use serde_json::{json, Value};
+
+const PROFILE: &str = "123e4567-e89b-42d3-a456-426614174000";
+
+fn identity() -> BytePermutation {
+    BytePermutation::new(std::array::from_fn(|idx| idx as u8)).unwrap()
+}
+
+fn rehash(envelope: &mut Value) {
+    let digest = canonical_payload_digest(&envelope["payload"]).unwrap();
+    envelope["sha256"] = Value::String(digest);
+}
+
+fn toy_envelope() -> Value {
+    let mut ordinary = Vec::new();
+    for id in 0..=255u32 {
+        ordinary.push(json!([id, BASE64.encode([id as u8])]));
+    }
+    for (id, bytes) in [
+        (256, b"ab".as_slice()),
+        (257, b"bc".as_slice()),
+        (258, b"abc".as_slice()),
+        (259, b"aa".as_slice()),
+        (260, b"aaaa".as_slice()),
+    ] {
+        ordinary.push(json!([id, BASE64.encode(bytes)]));
+    }
+    let payload = json!({
+        "format": "mixed-byte-bpe-v1",
+        "profile_id": PROFILE,
+        "source": {
+            "model_id": "toy",
+            "revision": "1",
+            "files_sha256": {
+                "tokenizer.json": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            }
+        },
+        "model_vocab_size": 301,
+        "ordinary_vocab": ordinary,
+        "merges": [
+            [97, 98, 256, 0],
+            [98, 99, 257, 1],
+            [256, 99, 258, 2],
+            [97, 257, 258, 3],
+            [97, 97, 259, 4],
+            [259, 259, 260, 5]
+        ],
+        "added_tokens": [{
+            "id": 300,
+            "bytes": BASE64.encode(b"<eos>"),
+            "flags": {
+                "special": true,
+                "normalized": false,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false
+            }
+        }],
+        "control_ids": {
+            "tokenizer_eos": [300],
+            "model_eos": [300],
+            "generation_eos": [300],
+            "generation_bos": [],
+            "generation_pad": []
+        },
+        "input_contract": "canonical-presegmented-bytes-v1",
+        "permutation_commitment": permutation_commitment(PROFILE, &identity()).unwrap()
+    });
+    let mut envelope = json!({"payload": payload, "sha256": "0".repeat(64)});
+    rehash(&mut envelope);
+    envelope
+}
+
+fn toy_artifact() -> MixedArtifact {
+    MixedArtifact::from_value(toy_envelope()).unwrap()
+}
+
+#[test]
+fn canonical_segmented_bpe_and_direct_special_events() {
+    let artifact = toy_artifact();
+    artifact.verify_permutation(&identity()).unwrap();
+    artifact.verify_source_file("tokenizer.json", b"").unwrap();
+    assert!(artifact
+        .verify_source_file("tokenizer.json", b"wrong")
+        .is_err());
+    assert_eq!(artifact.encode_segment(b""), Vec::<TokenId>::new());
+    assert_eq!(artifact.encode_segment(b"abc"), [258]);
+    assert_eq!(artifact.encode_segment(b"bc"), [257]);
+    assert_eq!(artifact.encode_segment(b"aaaa"), [260]);
+    assert_eq!(artifact.encode_segment(b"ababa"), [256, 256, 97]);
+    assert_eq!(artifact.encode_segments(&[b"ab", b"c"]), [256, 99]);
+    assert_eq!(artifact.encode_segments(&[b"a", b"a", b"a", b"a"]), [97; 4]);
+    assert!(!artifact.encode_segment(b"<eos>").contains(&300));
+    assert_eq!(artifact.accept_added_id(300).unwrap(), 300);
+    assert!(artifact.accept_added_id(97).is_err());
+
+    let env = artifact.clone().into_env().unwrap();
+    assert!(!env.tokenize_is_canonical());
+    assert_eq!(env.tokenize_bytes(b"abc"), [258]);
+    assert_eq!(
+        env.tokenize_bytes_special(b"<eos>"),
+        env.tokenize_bytes(b"<eos>")
+    );
+    let (tokens, markers) = env.tokenize_bytes_marker(b"\xff[300]");
+    assert_eq!(markers, 0);
+    assert!(!tokens.contains(&300));
+    assert!(env.tok_trie().is_special_token(300));
+    assert!(!env.tok_trie().is_special_token(255));
+    assert!(env.tok_trie().is_special_token(261));
+    assert_eq!(env.tok_trie().decode_raw(&[255]), [255]);
+    assert_eq!(env.tok_trie().decode(&[300]), b"<eos>");
+    assert_eq!(env.tok_trie().decode_raw(&[300]), b"\xff[300]");
+    assert_eq!(
+        env.tok_trie().decode_raw_to_decode(b"\xff[300]"),
+        b"\xff[300]"
+    );
+}
+
+#[test]
+fn special_token_ff_byte_is_not_stripped() {
+    let mut envelope = toy_envelope();
+    envelope["payload"]["added_tokens"][0]["bytes"] = Value::String(BASE64.encode([0xff]));
+    rehash(&mut envelope);
+    let env = MixedArtifact::from_value(envelope)
+        .unwrap()
+        .into_env()
+        .unwrap();
+    assert!(env.tok_trie().is_special_token(300));
+    assert!(!env.tok_trie().is_special_token(255));
+    assert_eq!(env.tok_trie().decode(&[300]), [0xff]);
+    assert_eq!(env.tok_trie().decode(&[255]), [0xff]);
+}
+
+#[test]
+fn malformed_artifacts_fail_closed() {
+    let mut bad = toy_envelope();
+    bad["sha256"] = Value::String("0".repeat(64));
+    assert!(MixedArtifact::from_value(bad).is_err());
+
+    assert!(
+        MixedArtifact::from_value_with_expected(toy_envelope(), Some(&"1".repeat(64))).is_err()
+    );
+
+    let mut bad = toy_envelope();
+    bad["payload"]["ordinary_vocab"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    rehash(&mut bad);
+    assert!(MixedArtifact::from_value(bad).is_err());
+
+    let mut bad = toy_envelope();
+    let duplicate = bad["payload"]["ordinary_vocab"][0].clone();
+    bad["payload"]["ordinary_vocab"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    rehash(&mut bad);
+    assert!(MixedArtifact::from_value(bad).is_err());
+
+    let mut bad = toy_envelope();
+    bad["payload"]["merges"][0][2] = json!(99);
+    rehash(&mut bad);
+    assert!(MixedArtifact::from_value(bad).is_err());
+
+    let mut bad = toy_envelope();
+    bad["payload"]["ordinary_vocab"][0][1] = json!("!");
+    rehash(&mut bad);
+    assert!(MixedArtifact::from_value(bad).is_err());
+
+    let mut bad = toy_envelope();
+    bad["payload"]["control_ids"]["generation_eos"] = json!([299]);
+    rehash(&mut bad);
+    assert!(MixedArtifact::from_value(bad).is_err());
+
+    let artifact = toy_artifact();
+    let reverse = BytePermutation::new(std::array::from_fn(|idx| 255 - idx as u8)).unwrap();
+    assert!(artifact.verify_permutation(&reverse).is_err());
+    assert!(permutation_commitment("not-a-uuid", &identity()).is_err());
+}
+
+fn terminal_envelope(tokenizer_eos: &[u32], generation_eos: &[u32]) -> Value {
+    let mut envelope = toy_envelope();
+    let added = envelope["payload"]["added_tokens"].as_array_mut().unwrap();
+    for (id, spelling) in [
+        (299, b"<generation-eos>".as_slice()),
+        (298, b"<other-eos>".as_slice()),
+    ] {
+        let mut token = added[0].clone();
+        token["id"] = json!(id);
+        token["bytes"] = Value::String(BASE64.encode(spelling));
+        added.push(token);
+    }
+    envelope["payload"]["control_ids"]["tokenizer_eos"] = json!(tokenizer_eos);
+    envelope["payload"]["control_ids"]["generation_eos"] = json!(generation_eos);
+    rehash(&mut envelope);
+    envelope
+}
+
+#[test]
+fn terminal_eos_union_matrix_drives_masks_and_actual_consume() {
+    let cases: [(&str, &[u32], &[u32], &[u32]); 5] = [
+        ("same", &[300], &[300], &[300]),
+        ("tokenizer-not-in-generation", &[300], &[299], &[300, 299]),
+        ("empty-generation", &[300], &[], &[300]),
+        ("empty-tokenizer", &[], &[299], &[299]),
+        (
+            "multiple-deduplicated",
+            &[300, 299],
+            &[298, 300],
+            &[300, 299, 298],
+        ),
+    ];
+    for (name, tokenizer_eos, generation_eos, expected) in cases {
+        let env = MixedArtifact::from_value(terminal_envelope(tokenizer_eos, generation_eos))
+            .unwrap()
+            .into_env()
+            .unwrap();
+        assert_eq!(env.tok_trie().eos_tokens(), expected, "{name}");
+        let tok_env: TokEnv = Arc::new(env);
+        let mut factory =
+            ParserFactory::new(&tok_env, InferenceCapabilities::default(), &[]).unwrap();
+        factory.quiet();
+        let make_matcher = || {
+            let input = TopLevelGrammar::from_lark(r#"start: "a" /[0-9]*/"#.to_string());
+            Matcher::new(factory.create_parser_from_init_default(GrammarInit::Serialized(input)))
+        };
+        let mut accepting = make_matcher();
+        accepting.consume_token(97).unwrap();
+        assert!(accepting.is_accepting().unwrap(), "{name}");
+        let mask = accepting.compute_mask_or_eos().unwrap();
+        for id in [298, 299, 300] {
+            assert_eq!(mask.is_allowed(id), expected.contains(&id), "{name}: {id}");
+        }
+        accepting.rollback(1).unwrap();
+        assert!(!accepting.is_accepting().unwrap(), "{name}");
+        accepting.consume_token(97).unwrap();
+        assert!(accepting.is_accepting().unwrap(), "{name}");
+        for &eos in expected {
+            let mut terminal = make_matcher();
+            terminal.consume_token(97).unwrap();
+            assert!(terminal.is_accepting().unwrap(), "{name}");
+            terminal.consume_token(eos).unwrap();
+            assert!(terminal.is_stopped(), "{name}: {eos}");
+            assert!(!terminal.is_error(), "{name}: {eos}");
+        }
+    }
+}

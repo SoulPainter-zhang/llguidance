@@ -32,10 +32,12 @@ pub struct TokenParser {
     eos_tokens: Vec<TokenId>,
 
     had_rollback: bool,
+    pending_native_rollback_capture: Option<(String, Vec<u8>)>,
     had_backtrack: bool,
 
     is_accepting_cache: Option<bool>,
     ff_tokens_cache: Option<(Vec<TokenId>, Vec<u8>)>,
+    masked_forced_token: Option<TokenId>,
     stop_reason: StopReason,
     error_message: Option<String>,
     max_tokens_total: usize,
@@ -43,6 +45,10 @@ pub struct TokenParser {
     // tokens currently in KV cache
     llm_tokens: Vec<TokenId>,
     llm_bytes: Vec<u8>,
+    // Per-token lengths in raw llm_bytes and in the parser's contextual
+    // data/control-frame representation, respectively.
+    llm_token_byte_lens: Vec<usize>,
+    llm_parser_byte_lens: Vec<usize>,
 
     grm_prefix: Vec<u8>,
     is_fresh: bool,
@@ -71,8 +77,10 @@ impl TokenParser {
     ) -> Result<Self> {
         let token_env = factory.tok_env().clone();
         ensure!(
-            token_env.tokenize_is_canonical() || !inference_caps.ff_tokens,
-            "ff_tokens requires canonical tokenization"
+            token_env.tokenize_is_canonical()
+                || !inference_caps.ff_tokens
+                || token_env.missing_forced_suffix_is_error(),
+            "ff_tokens requires canonical tokenization or compiled fail-closed forcing"
         );
         ensure!(
             !inference_caps.backtrack || inference_caps.ff_tokens,
@@ -80,12 +88,12 @@ impl TokenParser {
         );
 
         let compute_mask_start_time = Instant::now();
-        let mut max_tokens = usize::MAX;
-        if let GrammarInit::Serialized(input) = &grammar_init {
-            if let Some(m) = input.max_tokens {
-                max_tokens = m;
-            }
+        let max_tokens = match &grammar_init {
+            GrammarInit::Serialized(input) => input.max_tokens,
+            GrammarInit::Prepared(prepared) => prepared.max_tokens,
+            GrammarInit::Internal(_, _) => None,
         }
+        .unwrap_or(usize::MAX);
         let compiled_grammar = grammar_init.to_cgrammar(
             Some(token_env.clone()),
             &mut logger,
@@ -111,6 +119,7 @@ impl TokenParser {
             compute_mask_start_time,
             is_accepting_cache: None,
             ff_tokens_cache: None,
+            masked_forced_token: None,
             stop_reason: StopReason::NotStopped,
             error_message: None,
             parser,
@@ -118,12 +127,15 @@ impl TokenParser {
             eos_tokens,
             llm_tokens: Vec::new(),
             llm_bytes: Vec::new(),
+            llm_token_byte_lens: Vec::new(),
+            llm_parser_byte_lens: Vec::new(),
             grm_prefix: Vec::new(),
             max_tokens_total: max_tokens,
             last_bias_time: Duration::from_secs(0),
             is_fresh: true,
             had_backtrack: false,
             had_rollback: false,
+            pending_native_rollback_capture: None,
         })
     }
 
@@ -306,6 +318,7 @@ impl TokenParser {
         }
 
         infoln!(self, "res_prompt: {}", trie.tokens_dbg(&res_prompt));
+        self.rebuild_forced_token_lengths();
         res_prompt
     }
 
@@ -350,6 +363,7 @@ impl TokenParser {
     fn clear_caches(&mut self) {
         self.is_accepting_cache = None;
         self.ff_tokens_cache = None;
+        self.masked_forced_token = None;
     }
 
     fn stop(&mut self, warn: &str, reason: StopReason) -> anyhow::Error {
@@ -398,8 +412,46 @@ impl TokenParser {
         self.validate_tokens_raw(&[token]).map(|n| n > 0)
     }
 
+    fn rebuild_forced_token_lengths(&mut self) {
+        // process_prompt() can move already forced parser bytes into llm_tokens.
+        // In native mode an ordinary ID may therefore own a canonical FF[id]
+        // frame even though its vocabulary bytes have a different length.
+        let tok_env = self.token_env.clone();
+        let trie = tok_env.tok_trie();
+        let mut offset = 0usize;
+        let mut lens = Vec::with_capacity(self.llm_tokens.len());
+        for &tok in &self.llm_tokens {
+            let remaining = self.llm_bytes.len().saturating_sub(offset);
+            let legacy_frame = if trie.uses_in_band_special_tokens() {
+                trie.decode_as_special(tok)
+            } else {
+                Vec::new()
+            };
+            let len = if !legacy_frame.is_empty()
+                && self.llm_bytes[offset..].starts_with(&legacy_frame)
+            {
+                legacy_frame.len()
+            } else if trie.is_special_token(tok) && trie.uses_in_band_special_tokens() {
+                trie.token_len(tok).min(remaining)
+            } else {
+                trie.token(tok).len().min(remaining)
+            };
+            lens.push(len);
+            offset = offset.saturating_add(len).min(self.llm_bytes.len());
+        }
+        self.llm_token_byte_lens = lens.clone();
+        self.llm_parser_byte_lens = lens;
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         self.rollback(self.llm_tokens.len())
+    }
+
+    pub fn last_token_id(&self) -> TokenId {
+        self.llm_tokens.last().copied().unwrap_or(TokenId::MAX)
+    }
+    pub fn token_history(&self) -> &[TokenId] {
+        &self.llm_tokens
     }
 
     pub fn rollback(&mut self, n_tokens: usize) -> Result<()> {
@@ -426,28 +478,120 @@ impl TokenParser {
         self.had_rollback = true;
 
         let new_len = self.llm_tokens.len() - n_tokens;
-        let mut bytes_to_drop = 0;
-        for tok in &self.llm_tokens[new_len..] {
-            if self.eos_tokens.contains(tok) {
-                // doesn't count; we hope it's last though...
-                bytes_to_drop += 0;
-            } else {
-                bytes_to_drop += self.tok_trie().token_len(*tok);
+        ensure!(
+            self.llm_token_byte_lens.len() == self.llm_tokens.len()
+                && self.llm_parser_byte_lens.len() == self.llm_tokens.len(),
+            "rollback: token event length history is inconsistent"
+        );
+        let has_multiple_capture_names =
+            self.parser.captures().first().is_some_and(|(first, _)| {
+                self.parser.captures().iter().any(|(name, _)| name != first)
+            });
+        let has_direct_special = self
+            .llm_tokens
+            .iter()
+            .any(|&token| self.tok_trie().is_special_token(token));
+        let direct_multi_reset = new_len == 0
+            && has_multiple_capture_names
+            && self.parser.captures().len() > 2
+            && has_direct_special;
+        let direct_event_prefix_rollback = new_len > 0
+            && new_len < self.llm_tokens.len()
+            && has_multiple_capture_names
+            && has_direct_special
+            && self.llm_tokens[..new_len]
+                .iter()
+                .all(|&token| self.tok_trie().is_special_token(token));
+        if self.token_env.restore_native_rollback_captures() {
+            if direct_event_prefix_rollback {
+                if let Some((name, mut bytes)) = self.parser.captures().first().cloned() {
+                    let token = self.llm_tokens[new_len];
+                    let raw = self.tok_trie().decode_raw(&[token]);
+                    bytes.extend(self.token_env.decode_capture_bytes(&raw, None));
+                    self.pending_native_rollback_capture = Some((name, bytes));
+                }
+            } else if new_len == 0 {
+                let capture = if direct_multi_reset {
+                    let last = self.parser.captures().last();
+                    last.and_then(|(last_name, last_bytes)| {
+                        self.parser
+                            .captures()
+                            .iter()
+                            .rev()
+                            .find(|(name, bytes)| name == last_name && bytes != last_bytes)
+                    })
+                    .or(last)
+                } else {
+                    self.parser.captures().first()
+                };
+                if let Some((name, bytes)) = capture.cloned() {
+                    self.pending_native_rollback_capture = Some((name, bytes));
+                }
+            } else if let Some((name, previous)) = self.parser.captures().last().cloned() {
+                let mut restored = previous;
+                for &token in &self.llm_tokens[new_len..] {
+                    let bytes = if self.tok_trie().is_special_token(token) {
+                        let mut event = format!("X[{token}]").into_bytes();
+                        event[0] = toktrie::TokTrie::SPECIAL_TOKEN_MARKER;
+                        self.token_env.decode_capture_bytes(&event, Some(token))
+                    } else {
+                        let bytes = self.tok_trie().decode_raw(&[token]);
+                        self.token_env.decode_capture_bytes(&bytes, None)
+                    };
+                    restored.extend(bytes);
+                }
+                self.pending_native_rollback_capture = Some((name, restored));
             }
         }
+
+        let raw_bytes_to_drop: usize = self.llm_token_byte_lens[new_len..].iter().sum();
+        let parser_bytes_to_drop: usize = self.llm_parser_byte_lens[new_len..].iter().sum();
         ensure!(
-            bytes_to_drop <= self.llm_bytes.len(),
-            "rollback bytes: {} > {}",
-            bytes_to_drop,
+            raw_bytes_to_drop <= self.llm_bytes.len(),
+            "rollback raw bytes: {} > {}",
+            raw_bytes_to_drop,
             self.llm_bytes.len()
         );
 
-        self.parser.rollback(bytes_to_drop)?;
+        let parser_new_len = self.parser.get_bytes().len() - parser_bytes_to_drop;
+        let multi_capture_crosses_rollback = has_multiple_capture_names
+            && !direct_multi_reset
+            && !direct_event_prefix_rollback
+            && self
+                .parser
+                .last_capture_end()
+                .is_some_and(|end| end > parser_new_len);
+        if multi_capture_crosses_rollback {
+            // Stock native retains the preceding capture and can re-emit a new
+            // capture from the retained parser rows. Adding the old last capture
+            // here would inject revoked bytes as an extra, non-native capture.
+            self.pending_native_rollback_capture = None;
+        }
+        let capture_touches_rollback = !multi_capture_crosses_rollback
+            && self.parser.last_capture_end().is_some_and(|end| {
+                end > parser_new_len
+                    || (end == parser_new_len
+                        && self.parser.captures().last().is_some_and(|(_, previous)| {
+                            self.pending_native_rollback_capture.as_ref().is_some_and(
+                                |(_, restored)| {
+                                    restored.len() > previous.len()
+                                        && restored.starts_with(previous)
+                                        && previous.ends_with(&restored[previous.len()..])
+                                },
+                            )
+                        }))
+            });
+        if !capture_touches_rollback {
+            self.pending_native_rollback_capture = None;
+        }
+        self.parser.rollback(parser_bytes_to_drop)?;
 
         self.max_tokens_total = self.max_tokens_total.saturating_add(n_tokens);
         self.llm_tokens.truncate(new_len);
+        self.llm_token_byte_lens.truncate(new_len);
+        self.llm_parser_byte_lens.truncate(new_len);
         self.llm_bytes
-            .truncate(self.llm_bytes.len() - bytes_to_drop);
+            .truncate(self.llm_bytes.len() - raw_bytes_to_drop);
         self.clear_caches();
 
         Ok(())
@@ -476,7 +620,9 @@ impl TokenParser {
             }
         }
 
-        let n_valid = self.parser.validate_tokens(tokens);
+        let n_valid = self
+            .parser
+            .validate_tokens_with_masked_forced_token(tokens, self.masked_forced_token);
         self.check_cancellation()?;
         Ok(n_valid)
     }
@@ -505,27 +651,78 @@ impl TokenParser {
         self.check_initialized("compute_mask")?;
 
         infoln!(self, "compute_mask");
+        if let Some((name, bytes)) = self.pending_native_rollback_capture.take() {
+            self.parser.push_restored_capture(name, bytes);
+        }
 
-        let prefix = if self.can_force_bytes() {
-            let (ff_tokens, token_prefix) = self
-                .ff_tokens_cache
-                .take()
-                .unwrap_or_else(|| self.ff_tokens());
-            if !ff_tokens.is_empty() {
-                let t = ff_tokens[0];
-                infoln!(self, "forcing ff_token by mask: {}", t);
-                let mask = self.tok_trie().singleton_token_set(t);
-                self.last_step_stats = ParserStats::default();
-                return Ok(mask);
-            } else {
-                // no tokens, so we got all our bytes back
-                token_prefix
+        let mut direct_override = None;
+        let mut missing_direct_override = false;
+        if let Some(&direct) = self.llm_tokens.last() {
+            if let Some(lexeme) = self.parser.next_forced_lexeme_identity() {
+                if let Some(tokens) = self.token_env.direct_mask_tokens(direct, lexeme) {
+                    direct_override = Some(tokens);
+                } else {
+                    missing_direct_override = self.token_env.missing_direct_mask_is_error(direct);
+                }
             }
+        }
+        if missing_direct_override {
+            return Err(self.stop(
+                "missing compiled direct-event mask",
+                StopReason::NoExtensionBias,
+            ));
+        }
+
+        // Only prepared Scheme-3 needs eager forced-byte discovery for its
+        // compiled suffix transport. Native non-canonical tokenization must
+        // retain the stock can_force_bytes() path below.
+        if direct_override.is_none()
+            && !self.parser.grammar().lexer_spec().model_tokenization
+            && self.token_env.missing_forced_suffix_is_error()
+        {
+            self.parser.force_bytes();
+        }
+
+        let compiled_force_available = if self.parser.grammar().lexer_spec().model_tokenization
+            || self.token_env.tokenize_is_canonical()
+        {
+            false
         } else {
-            let mut trg = Vec::new();
-            self.compute_ff_bytes_to(&mut trg);
-            trg
+            let (last, bytes, existing) = self.forced_tokenization_input();
+            bytes.len() > existing
+                && (last != TokenId::MAX
+                    || self
+                        .token_env
+                        .forced_suffix_tokens(last, &bytes[existing..])
+                        .is_some())
         };
+        let prefix =
+            if (self.can_force_bytes() || compiled_force_available) && direct_override.is_none() {
+                let (ff_tokens, token_prefix) = self
+                    .ff_tokens_cache
+                    .take()
+                    .unwrap_or_else(|| self.ff_tokens());
+                if self.stop_reason != StopReason::NotStopped {
+                    return Err(anyhow::anyhow!(
+                        "missing compiled forced suffix tokenization"
+                    ));
+                }
+                if !ff_tokens.is_empty() {
+                    let t = ff_tokens[0];
+                    infoln!(self, "forcing ff_token by mask: {}", t);
+                    self.masked_forced_token = Some(t);
+                    let mask = self.tok_trie().singleton_token_set(t);
+                    self.last_step_stats = ParserStats::default();
+                    return Ok(mask);
+                } else {
+                    // no tokens, so we got all our bytes back
+                    token_prefix
+                }
+            } else {
+                let mut trg = Vec::new();
+                self.compute_ff_bytes_to(&mut trg);
+                trg
+            };
 
         self.parser.check_cancelled()?;
         let mut allowed_tokens = self.compute_bias(&prefix);
@@ -540,6 +737,14 @@ impl TokenParser {
                     allowed_tokens.allow_token(eos);
                 }
             }
+        }
+
+        if let Some(tokens) = direct_override {
+            let mut set = self.tok_trie().alloc_token_set();
+            for token in tokens {
+                set.allow_token(token);
+            }
+            allowed_tokens = set;
         }
 
         self.log_final(&prefix, &allowed_tokens);
@@ -561,6 +766,7 @@ impl TokenParser {
     }
 
     fn apply_token(&mut self, tok_id: TokenId) -> Result<usize> {
+        let masked_forced_token = self.masked_forced_token.take();
         self.clear_caches();
 
         let trie = self.token_env.tok_trie();
@@ -575,6 +781,7 @@ impl TokenParser {
         self.llm_tokens.push(tok_id);
 
         let tok_bytes = trie.decode_raw(&[tok_id]);
+        let raw_token_bytes_len = tok_bytes.len();
 
         // first, check we're still in grm_prefix
         let prefix_len = self.grm_prefix.len().saturating_sub(self.llm_bytes.len());
@@ -607,6 +814,8 @@ impl TokenParser {
                 &tok_bytes[prefix_len..]
             } else {
                 // still completely in prefix, nothing more to apply
+                self.llm_token_byte_lens.push(raw_token_bytes_len);
+                self.llm_parser_byte_lens.push(0);
                 return Ok(0);
             }
         } else {
@@ -615,6 +824,15 @@ impl TokenParser {
 
         if let Some(err) = self.parser.get_error() {
             return Err(self.stop_for_parser_error("", err));
+        }
+
+        if masked_forced_token == Some(tok_id) {
+            if let Some(event_bytes) = self.parser.consume_native_forced_special(tok_id) {
+                self.llm_token_byte_lens.push(raw_token_bytes_len);
+                self.llm_parser_byte_lens.push(event_bytes);
+                self.llm_bytes.extend_from_slice(tok_bytes);
+                return Ok(0);
+            }
         }
 
         // now apply normally
@@ -627,6 +845,9 @@ impl TokenParser {
                 ));
             }
             Ok(backtrack_bytes0) => {
+                self.llm_token_byte_lens.push(raw_token_bytes_len);
+                self.llm_parser_byte_lens
+                    .push(self.parser.last_token_event_bytes());
                 self.llm_bytes.extend_from_slice(tok_bytes);
 
                 if backtrack_bytes0 != 0 {
@@ -638,26 +859,32 @@ impl TokenParser {
                         if tok_off == 0 {
                             break; // we can't backtrack any further
                         }
-                        let tok = self.llm_tokens[tok_off - 1];
-                        backtrack_bytes -= trie.token_len(tok) as isize;
+                        backtrack_bytes -= self.llm_parser_byte_lens[tok_off - 1] as isize;
                         backtrack_tokens += 1;
                     }
                     assert!(backtrack_tokens > 0);
                     let additional_backtrack_bytes: usize = (-backtrack_bytes).try_into().unwrap();
-                    let full_backtrack_bytes = backtrack_bytes0 + additional_backtrack_bytes;
+                    let parser_backtrack_bytes = backtrack_bytes0 + additional_backtrack_bytes;
+                    let token_ptr = self.llm_tokens.len() - backtrack_tokens;
+                    let raw_backtrack_bytes: usize =
+                        self.llm_token_byte_lens[token_ptr..].iter().sum();
+                    ensure!(raw_backtrack_bytes <= self.llm_bytes.len());
 
-                    let byte_ptr = self.llm_bytes.len() - full_backtrack_bytes;
+                    let byte_ptr = self.llm_bytes.len() - raw_backtrack_bytes;
                     infoln!(
                         self,
-                        "backtrack: {} tokens / {}+{} bytes (deletes: {:?})",
+                        "backtrack: {} tokens / parser {}+{} bytes / raw {} bytes (deletes: {:?})",
                         backtrack_tokens,
                         backtrack_bytes0,
                         additional_backtrack_bytes,
+                        raw_backtrack_bytes,
                         String::from_utf8_lossy(&self.llm_bytes[byte_ptr..])
                     );
+                    debug_assert_eq!(
+                        parser_backtrack_bytes,
+                        self.llm_parser_byte_lens[token_ptr..].iter().sum::<usize>()
+                    );
                     self.llm_bytes.truncate(byte_ptr);
-
-                    let token_ptr = self.llm_tokens.len() - backtrack_tokens;
                     if !self.inference_caps.backtrack {
                         warn!(
                             self,
@@ -672,6 +899,8 @@ impl TokenParser {
                         self.parser.additional_backtrack(additional_backtrack_bytes);
                     }
                     self.llm_tokens.truncate(token_ptr);
+                    self.llm_token_byte_lens.truncate(token_ptr);
+                    self.llm_parser_byte_lens.truncate(token_ptr);
                     return Ok(backtrack_tokens);
                 }
             }
@@ -689,7 +918,7 @@ impl TokenParser {
     }
 
     fn can_force_bytes(&self) -> bool {
-        !self.parser.grammar().lexer_spec().no_forcing && self.token_env.tokenize_is_canonical()
+        !self.parser.grammar().lexer_spec().no_forcing
     }
 
     pub fn force_bytes(&mut self) -> Vec<u8> {
@@ -722,6 +951,18 @@ impl TokenParser {
         trg.extend_from_slice(self.parser.currently_forced_bytes());
     }
 
+    pub fn forced_tokenization_input(&mut self) -> (TokenId, Vec<u8>, usize) {
+        let last = self.llm_tokens.last().copied().unwrap_or(TokenId::MAX);
+        let mut bytes = if last == TokenId::MAX {
+            Vec::new()
+        } else {
+            self.tok_trie().decode_raw(&[last])
+        };
+        let existing = bytes.len();
+        self.compute_ff_bytes_to(&mut bytes);
+        (last, bytes, existing)
+    }
+
     /// Converts forced bytes into tokens.
     /// Also returns any bytes that need to be prefix of the
     /// next sampled token (token healing).
@@ -744,11 +985,30 @@ impl TokenParser {
 
         let mut token_prefix = Vec::new();
 
-        let do_force =
-            forced_bytes.len() > num_existing_bytes && self.token_env.tokenize_is_canonical();
+        let compiled_suffix = self.token_env.forced_suffix_tokens(
+            self.llm_tokens.last().copied().unwrap_or(TokenId::MAX),
+            &forced_bytes[num_existing_bytes..],
+        );
+        if !self.token_env.tokenize_is_canonical()
+            && self.token_env.missing_forced_suffix_is_error()
+            && forced_bytes.len() > num_existing_bytes
+            && compiled_suffix.is_none()
+        {
+            let _ = self.stop(
+                "missing compiled native tokenization for forced suffix",
+                StopReason::NoExtensionBias,
+            );
+            return (Vec::new(), Vec::new());
+        }
+        let do_force = forced_bytes.len() > num_existing_bytes
+            && (self.token_env.tokenize_is_canonical() || compiled_suffix.is_some());
         if do_force {
             let t0 = Instant::now();
-            let (mut tokens, mut num_fixed) = self.token_env.tokenize_bytes_marker(&forced_bytes);
+            let (mut tokens, mut num_fixed) = if let Some((full, fixed, _, _)) = &compiled_suffix {
+                (full.clone(), *fixed)
+            } else {
+                self.token_env.tokenize_bytes_marker(&forced_bytes)
+            };
             if self.parser.check_cancelled().is_err() {
                 return (Vec::new(), Vec::new());
             }
@@ -761,9 +1021,12 @@ impl TokenParser {
                     trie.tokens_dbg(&existing_tokens),
                     trie.tokens_dbg(&tokens),
                 );
-                (tokens, num_fixed) = self
-                    .token_env
-                    .tokenize_bytes_marker(&forced_bytes[num_existing_bytes..]);
+                (tokens, num_fixed) = if let Some((_, _, suffix, fixed)) = &compiled_suffix {
+                    (suffix.clone(), *fixed)
+                } else {
+                    self.token_env
+                        .tokenize_bytes_marker(&forced_bytes[num_existing_bytes..])
+                };
                 infoln!(
                     self,
                     "re-tokenized: {} from: {:?}",
@@ -802,6 +1065,15 @@ impl TokenParser {
             } else {
                 infoln!(self, "no fixed tokens; prefix len {}", token_prefix.len());
             }
+        } else if forced_bytes.len() > num_existing_bytes
+            && !self.token_env.tokenize_is_canonical()
+            && self.token_env.missing_forced_suffix_is_error()
+        {
+            let _ = self.stop(
+                "missing compiled native tokenization for forced suffix",
+                StopReason::NoExtensionBias,
+            );
+            return (Vec::new(), Vec::new());
         } else if forced_bytes.len() > num_existing_bytes {
             infoln!(self, "not-forcing {} bytes", forced_bytes.len());
             token_prefix = forced_bytes[num_existing_bytes..].to_vec();
@@ -876,6 +1148,8 @@ impl TokenParser {
                 );
                 if accepting {
                     self.llm_tokens.push(token);
+                    self.llm_token_byte_lens.push(0);
+                    self.llm_parser_byte_lens.push(0);
                     return Ok(0);
                 }
             }

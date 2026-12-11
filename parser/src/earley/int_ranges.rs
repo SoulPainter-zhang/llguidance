@@ -1,8 +1,15 @@
-#[cfg(feature = "lark")]
 use anyhow::{ensure, Result};
 use derivre::{NextByte, RandomState};
 use indexmap::IndexSet;
 use serde::Deserialize;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IntRangesAlphabet {
+    digits: [u8; 10],
+    digit_values: [u8; 256],
+    hyphen: u8,
+    separator: Vec<u8>,
+}
 
 /// Lark's ordered interval sequence. Bounds are inclusive and every interval
 /// consumes at least one ID, so the numeric domain also bounds the count.
@@ -22,11 +29,165 @@ pub(crate) struct IntRanges {
     pub min_ranges: u64,
     /// An omitted limit is bounded only by the number of available IDs.
     pub max_ranges: Option<u64>,
+    /// Offline-conjugated syntax bytes; numeric state remains in the original domain.
+    #[serde(skip)]
+    byte_alphabet: Option<IntRangesAlphabet>,
 }
 
 impl IntRanges {
+    /// Maps only decimal syntax. Arbitrary lexer bytes are never translated,
+    /// and all interval arithmetic continues to use original integer values.
+    pub fn conjugate_bytes(&mut self, permutation: &crate::scheme3::BytePermutation) {
+        assert!(
+            self.byte_alphabet.is_none(),
+            "interval bytes already conjugated"
+        );
+        let mut digits = [0u8; 10];
+        let mut digit_values = [u8::MAX; 256];
+        for (digit, slot) in digits.iter_mut().enumerate() {
+            let mapped = permutation.map_byte(b'0' + digit as u8);
+            *slot = mapped;
+            digit_values[mapped as usize] = digit as u8;
+        }
+        self.byte_alphabet = Some(IntRangesAlphabet {
+            digits,
+            digit_values,
+            hyphen: permutation.map_byte(b'-'),
+            separator: permutation.map_bytes(self.separator.as_bytes()),
+        });
+    }
+
+    pub(crate) fn to_wire(&self) -> crate::scheme3::wire::IntRangesWire {
+        crate::scheme3::wire::IntRangesWire {
+            min: self.min,
+            max: self.max,
+            width: self.width,
+            separator: self.separator.clone(),
+            min_ranges: self.min_ranges,
+            max_ranges: self.max_ranges,
+            byte_alphabet: self.byte_alphabet.as_ref().map(|alphabet| {
+                crate::scheme3::wire::IntRangesAlphabetWire {
+                    digits: alphabet.digits,
+                    hyphen: alphabet.hyphen,
+                    separator_bytes: alphabet.separator.clone(),
+                }
+            }),
+        }
+    }
+
+    pub(crate) fn from_wire(wire: crate::scheme3::wire::IntRangesWire) -> Result<Self> {
+        let mut result = Self {
+            min: wire.min,
+            max: wire.max,
+            width: wire.width,
+            separator: wire.separator,
+            min_ranges: wire.min_ranges,
+            max_ranges: wire.max_ranges,
+            byte_alphabet: None,
+        };
+        result.validate()?;
+        if let Some(alphabet) = wire.byte_alphabet {
+            ensure!(
+                alphabet.separator_bytes.len() == result.separator.len(),
+                "%int_ranges: conjugated separator length differs from the original"
+            );
+            ensure!(
+                !alphabet.separator_bytes.is_empty(),
+                "%int_ranges: conjugated separator is empty"
+            );
+
+            // Check one consistent partial byte bijection across digits, '-',
+            // and every separator byte. Repeated source bytes must map equally;
+            // distinct source bytes must never alias after import.
+            let mut source_to_target = [-1i16; 256];
+            let mut target_to_source = [-1i16; 256];
+            let mut record = |source: u8, target: u8| -> Result<()> {
+                let old_target = source_to_target[source as usize];
+                let old_source = target_to_source[target as usize];
+                ensure!(
+                    old_target == -1 || old_target == i16::from(target),
+                    "%int_ranges: source byte 0x{source:02x} has inconsistent mappings"
+                );
+                ensure!(
+                    old_source == -1 || old_source == i16::from(source),
+                    "%int_ranges: conjugated byte 0x{target:02x} is not bijective"
+                );
+                source_to_target[source as usize] = i16::from(target);
+                target_to_source[target as usize] = i16::from(source);
+                Ok(())
+            };
+            let mut digit_values = [u8::MAX; 256];
+            for (digit, &mapped) in alphabet.digits.iter().enumerate() {
+                record(b'0' + digit as u8, mapped)?;
+                digit_values[mapped as usize] = digit as u8;
+            }
+            record(b'-', alphabet.hyphen)?;
+            for (&source, &target) in result
+                .separator
+                .as_bytes()
+                .iter()
+                .zip(alphabet.separator_bytes.iter())
+            {
+                record(source, target)?;
+            }
+            result.byte_alphabet = Some(IntRangesAlphabet {
+                digits: alphabet.digits,
+                digit_values,
+                hyphen: alphabet.hyphen,
+                separator: alphabet.separator_bytes,
+            });
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn has_byte_alphabet(&self) -> bool {
+        self.byte_alphabet.is_some()
+    }
+    fn digit_value(&self, byte: u8) -> Option<u32> {
+        if let Some(alphabet) = &self.byte_alphabet {
+            let value = alphabet.digit_values[byte as usize];
+            (value != u8::MAX).then_some(u32::from(value))
+        } else if byte.is_ascii_digit() {
+            Some(u32::from(byte - b'0'))
+        } else {
+            None
+        }
+    }
+
+    fn hyphen_byte(&self) -> u8 {
+        self.byte_alphabet
+            .as_ref()
+            .map_or(b'-', |alphabet| alphabet.hyphen)
+    }
+
+    fn separator_bytes(&self) -> &[u8] {
+        if let Some(alphabet) = &self.byte_alphabet {
+            &alphabet.separator
+        } else {
+            self.separator.as_bytes()
+        }
+    }
+
+    fn probe_bytes(&self) -> [u8; 12] {
+        let mut result = [0u8; 12];
+        if let Some(alphabet) = &self.byte_alphabet {
+            result[..10].copy_from_slice(&alphabet.digits);
+        } else {
+            result[..10].copy_from_slice(b"0123456789");
+        }
+        result[10] = self.hyphen_byte();
+        result[11] = self.separator_bytes()[0];
+        result
+    }
+
+    /// Bytes that must remain distinct in the shared lexer alphabet.
+    pub fn lexer_bytes(&self) -> Vec<u8> {
+        let mut result = self.probe_bytes()[..11].to_vec();
+        result.extend_from_slice(self.separator_bytes());
+        result
+    }
+
     /// Rejects oversized widths or separators and impossible sequence constraints.
-    #[cfg(feature = "lark")]
     pub fn validate(&self) -> Result<()> {
         ensure!(self.min <= self.max, "%int_ranges: min must be <= max");
         ensure!(self.width <= 10, "%int_ranges: width must be at most 10");
@@ -139,14 +300,14 @@ impl IntRangesMatcher {
         self.cost += 1;
         let pos = self.positions[id as usize];
         if let Phase::Separator(offset) = pos.phase {
-            return NextByte::ForcedByte(self.config.separator.as_bytes()[usize::from(offset)]);
+            return NextByte::ForcedByte(self.config.separator_bytes()[usize::from(offset)]);
         }
         let mut next = if self.is_accepting(id) {
             NextByte::ForcedEOI
         } else {
             NextByte::Dead
         };
-        for byte in (b'0'..=b'9').chain([b'-', self.config.separator.as_bytes()[0]]) {
+        for byte in self.config.probe_bytes() {
             if self.step(pos, byte).is_some() {
                 next = next | NextByte::ForcedByte(byte);
                 if next.is_some_bytes() {
@@ -215,27 +376,24 @@ impl IntRangesMatcher {
     fn step(&mut self, mut pos: Position, byte: u8) -> Option<Position> {
         self.cost += 1;
         if let Phase::Separator(offset) = pos.phase {
-            if byte != self.config.separator.as_bytes()[usize::from(offset)] {
+            if byte != self.config.separator_bytes()[usize::from(offset)] {
                 return None;
             }
-            pos.phase = if usize::from(offset) + 1 == self.config.separator.len() {
+            pos.phase = if usize::from(offset) + 1 == self.config.separator_bytes().len() {
                 Phase::Start
             } else {
                 Phase::Separator(offset + 1)
             };
             return Some(pos);
         }
-        if byte.is_ascii_digit() {
+        if let Some(digit) = self.config.digit_value(byte) {
             if pos.digits >= 10
                 || (self.config.width > 0 && u32::from(pos.digits) >= self.config.width)
                 || (self.config.width == 0 && pos.digits > 0 && pos.value == 0)
             {
                 return None;
             }
-            pos.value = pos
-                .value
-                .checked_mul(10)?
-                .checked_add(u32::from(byte - b'0'))?;
+            pos.value = pos.value.checked_mul(10)?.checked_add(digit)?;
             pos.digits += 1;
             return self.viable_number(&pos).then_some(pos);
         }
@@ -243,19 +401,19 @@ impl IntRangesMatcher {
             return None;
         }
         match pos.phase {
-            Phase::Start if byte == b'-' => {
+            Phase::Start if byte == self.config.hyphen_byte() => {
                 pos.phase = Phase::End;
                 pos.lower = pos.value;
             }
             Phase::Start | Phase::End
-                if byte == self.config.separator.as_bytes()[0]
+                if byte == self.config.separator_bytes()[0]
                     && pos.count + 1 < self.config.max_ranges.unwrap_or(u64::MAX)
                     && pos.value < self.config.max =>
             {
                 if self.config.max_ranges.is_some() {
                     pos.count += 1;
                 }
-                pos.phase = if self.config.separator.len() == 1 {
+                pos.phase = if self.config.separator_bytes().len() == 1 {
                     Phase::Start
                 } else {
                     Phase::Separator(1)
@@ -329,6 +487,7 @@ mod tests {
                 separator: ",".into(),
                 min_ranges: 1,
                 max_ranges: None,
+                byte_alphabet: None,
             });
             for value in [0u32, 1, 3, 4, 9, 10, 31, 32, 33, 99, 300, 350, 999] {
                 for lower in [

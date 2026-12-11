@@ -302,6 +302,73 @@ impl Matcher {
         }
     }
 
+    pub fn forced_tokenization_input(&mut self) -> Result<(TokenId, Vec<u8>, usize)> {
+        match &mut self.0 {
+            MatcherState::Normal(inner) => Ok(inner.parser.forced_tokenization_input()),
+            _ => Ok((TokenId::MAX, Vec::new(), 0)),
+        }
+    }
+
+    pub fn token_history(&self) -> Result<Vec<TokenId>> {
+        match &self.0 {
+            MatcherState::Normal(inner) => Ok(inner.parser.token_history().to_vec()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub fn last_token_id(&self) -> Result<TokenId> {
+        match &self.0 {
+            MatcherState::Normal(inner) => Ok(inner.parser.last_token_id()),
+            _ => Ok(TokenId::MAX),
+        }
+    }
+
+    pub fn parser_in_nested_grammar(&mut self) -> Result<bool> {
+        match &mut self.0 {
+            MatcherState::Normal(inner) => Ok(inner.parser.parser.nested_grammar_active()),
+            MatcherState::Error(e) => Err(anyhow!("{}", e)),
+            MatcherState::Cancelled => Err(Cancelled.into()),
+        }
+    }
+
+    pub fn mask_state_key(&self) -> Result<(u32, u32)> {
+        match &self.0 {
+            MatcherState::Normal(inner) => Ok(inner.parser.parser.mask_state_key()),
+            MatcherState::Error(e) => Err(anyhow!("{}", e)),
+            MatcherState::Cancelled => Err(Cancelled.into()),
+        }
+    }
+
+    pub fn next_forced_lexeme_identity(&self) -> Result<Option<u32>> {
+        match &self.0 {
+            MatcherState::Normal(inner) => Ok(inner.parser.parser.next_forced_lexeme_identity()),
+            MatcherState::Error(e) => Err(anyhow!("{}", e)),
+            MatcherState::Cancelled => Err(Cancelled.into()),
+        }
+    }
+
+    pub fn parser_forced_bytes(&mut self) -> Result<Vec<u8>> {
+        self.with_inner(|inner| Ok(inner.parser.parser.force_bytes().to_vec()))
+    }
+
+    pub fn current_forced_bytes(&self) -> Result<Vec<u8>> {
+        match &self.0 {
+            MatcherState::Normal(inner) => {
+                Ok(inner.parser.parser.currently_forced_bytes().to_vec())
+            }
+            MatcherState::Error(e) => Err(anyhow!("{}", e)),
+            MatcherState::Cancelled => Err(Cancelled.into()),
+        }
+    }
+
+    pub fn parser_stats(&self) -> Result<&ParserStats> {
+        match &self.0 {
+            MatcherState::Normal(inner) => Ok(inner.parser.parser_stats()),
+            MatcherState::Error(e) => Err(anyhow!("{}", e)),
+            MatcherState::Cancelled => Err(Cancelled.into()),
+        }
+    }
+
     pub fn last_step_stats(&self) -> Result<&ParserStats> {
         match &self.0 {
             MatcherState::Normal(inner) => Ok(inner.parser.last_step_stats()),

@@ -7,17 +7,26 @@ use llguidance::api::GrammarInit;
 use llguidance::api::TopLevelGrammar;
 use llguidance::toktrie::{InferenceCapabilities, SimpleVob, TokEnv, TokenId};
 use llguidance::{json_merge, Logger, Matcher, ParserFactory};
-use pyo3::types::{PyList, PyTuple};
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::types::{PyBytes, PyList, PyTuple};
+use pyo3::{
+    exceptions::{PyRuntimeError, PyValueError},
+    prelude::*,
+};
 use serde_json::json;
 
 use crate::parserlimits::LLParserLimits;
 use crate::py::LLTokenizer;
 use crate::pyjson::{str_or_dict_to_value, stringify_if_needed, to_json_value};
 
+impl LLMatcher {
+    pub(crate) fn from_parts(inner: Matcher, tok_env: TokEnv) -> Self {
+        Self { inner, tok_env }
+    }
+}
+
 // #[derive(Clone)]
 #[pyclass]
-struct LLMatcher {
+pub(crate) struct LLMatcher {
     inner: Matcher,
     tok_env: TokEnv,
 }
@@ -87,18 +96,21 @@ impl LLExecutor {
 
         use rayon::prelude::*;
 
-        py.detach(|| {
-            self.pool.install(|| {
-                mut_refs2.into_par_iter().for_each(|(interp, idx)| {
-                    interp.unsafe_compute_mask_ptr_inner(
-                        trg_ptr + idx * one_mask_bytes,
-                        one_mask_bytes,
-                    )
+        return py
+            .detach(|| {
+                self.pool.install(|| {
+                    mut_refs2
+                        .into_par_iter()
+                        .map(|(interp, idx)| {
+                            interp.unsafe_compute_mask_ptr_inner(
+                                trg_ptr + idx * one_mask_bytes,
+                                one_mask_bytes,
+                            )
+                        })
+                        .collect::<PyResult<Vec<_>>>()
                 })
             })
-        });
-
-        Ok(())
+            .map(|_| ());
     }
 
     fn unsafe_compute_mask_ptr_with_draft_token(
@@ -151,21 +163,22 @@ impl LLExecutor {
 
         use rayon::prelude::*;
 
-        py.detach(|| {
-            self.pool.install(|| {
-                mut_refs2
-                    .into_par_iter()
-                    .for_each(|(interp, idx, draft_tokens)| {
-                        interp.unsafe_compute_mask_ptr_inner_with_draft_tokens(
-                            trg_ptr + idx * one_mask_bytes,
-                            one_mask_bytes,
-                            draft_tokens,
-                        );
-                    })
+        return py
+            .detach(|| {
+                self.pool.install(|| {
+                    mut_refs2
+                        .into_par_iter()
+                        .map(|(interp, idx, draft_tokens)| {
+                            interp.unsafe_compute_mask_ptr_inner_with_draft_tokens(
+                                trg_ptr + idx * one_mask_bytes,
+                                one_mask_bytes,
+                                draft_tokens,
+                            )
+                        })
+                        .collect::<PyResult<Vec<_>>>()
+                })
             })
-        });
-
-        Ok(())
+            .map(|_| ());
     }
 
     fn consume_token_par(
@@ -228,12 +241,13 @@ impl LLMatcher {
         Ok(())
     }
 
-    fn unsafe_compute_mask_ptr_inner(&mut self, trg_ptr: usize, trg_bytes: usize) {
-        let r = self.compute_mask_or_eos();
+    fn unsafe_compute_mask_ptr_inner(&mut self, trg_ptr: usize, trg_bytes: usize) -> PyResult<()> {
+        let r = self.compute_mask_or_eos()?;
         let trg_slice =
             unsafe { std::slice::from_raw_parts_mut(trg_ptr as *mut u32, trg_bytes / 4) };
         let src = r.as_slice();
         trg_slice.copy_from_slice(&src[0..trg_slice.len()]);
+        Ok(())
     }
 
     fn unsafe_compute_mask_ptr_inner_with_draft_tokens(
@@ -241,12 +255,12 @@ impl LLMatcher {
         trg_ptr: usize,
         trg_bytes: usize,
         draft_tokens: Vec<TokenId>,
-    ) {
+    ) -> PyResult<()> {
         let mut state_advancements = 0;
         let spec_k = draft_tokens.len();
         #[allow(clippy::needless_range_loop)]
         for token_idx in 0..=spec_k {
-            self.unsafe_compute_mask_ptr_inner(trg_ptr + token_idx * trg_bytes, trg_bytes);
+            self.unsafe_compute_mask_ptr_inner(trg_ptr + token_idx * trg_bytes, trg_bytes)?;
 
             if token_idx == spec_k || self.inner.is_stopped() {
                 break;
@@ -262,19 +276,35 @@ impl LLMatcher {
         if state_advancements > 0 {
             self.rollback(state_advancements);
         }
+        Ok(())
     }
 
     fn eos_token_set(&self) -> SimpleVob {
         self.tok_env.tok_trie().eos_token_set()
     }
 
-    fn compute_mask_or_eos(&mut self) -> SimpleVob {
+    fn compute_mask_or_eos(&mut self) -> PyResult<SimpleVob> {
+        // Preserve the stock native wrapper's historical EOS fallback. Only
+        // prepared Scheme-3 opts into strict internal-error propagation.
+        if !self.tok_env.missing_forced_suffix_is_error() {
+            return Ok(if self.inner.is_stopped() {
+                self.eos_token_set()
+            } else {
+                self.inner
+                    .compute_mask()
+                    .unwrap_or_else(|_| self.eos_token_set())
+            });
+        }
+        let existing_error = self.inner.get_error();
+        if let Some(existing_error) = existing_error {
+            return Err(PyRuntimeError::new_err(existing_error));
+        }
         if self.inner.is_stopped() {
-            self.eos_token_set()
+            Ok(self.eos_token_set())
         } else {
             self.inner
                 .compute_mask()
-                .unwrap_or_else(|_| self.eos_token_set())
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))
         }
     }
 
@@ -317,7 +347,7 @@ fn new_matcher(
     Matcher::new(inner)
 }
 
-fn extract_grammar(grammar: Bound<'_, PyAny>) -> Result<(String, TopLevelGrammar)> {
+pub(crate) fn extract_grammar(grammar: Bound<'_, PyAny>) -> Result<(String, TopLevelGrammar)> {
     if let Ok(s) = grammar.extract::<String>() {
         let r = TopLevelGrammar::from_lark_or_grammar_list(&s)?;
         Ok((s, r))
@@ -352,6 +382,28 @@ impl LLMatcher {
             inner,
             tok_env: fact.tok_env().clone(),
         }
+    }
+
+    /// Import a prepared Scheme-3 grammar using only deployment-side inputs.
+    ///
+    /// No native tokenizer, source grammar, or byte permutation is accepted.
+    /// Binding, digest, ABI, and internal-wire validation happen before return.
+    /// SHA-256 is not provenance authentication; use trusted artifact distribution.
+    #[staticmethod]
+    fn from_scheme3(
+        py: Python<'_>,
+        mixed_artifact: &Bound<'_, PyBytes>,
+        prepared_grammar: &Bound<'_, PyBytes>,
+    ) -> PyResult<Self> {
+        let mixed_artifact = crate::scheme3::copy_bounded_json(mixed_artifact, "mixed artifact")?;
+        let prepared_grammar =
+            crate::scheme3::copy_bounded_json(prepared_grammar, "prepared grammar")?;
+        let (inner, tok_env) = py
+            .detach(move || {
+                crate::scheme3::import_deployed_matcher(&mixed_artifact, &prepared_grammar)
+            })
+            .map_err(val_error)?;
+        Ok(Self { inner, tok_env })
     }
 
     #[staticmethod]
@@ -485,8 +537,7 @@ impl LLMatcher {
         py: Python<'_>,
     ) -> PyResult<()> {
         self.validate_mask_ptr(trg_ptr, trg_bytes)?;
-        py.detach(|| self.unsafe_compute_mask_ptr_inner(trg_ptr, trg_bytes));
-        Ok(())
+        py.detach(|| self.unsafe_compute_mask_ptr_inner(trg_ptr, trg_bytes))
     }
 
     fn unsafe_compute_mask_ptr_with_draft_token(
@@ -499,26 +550,25 @@ impl LLMatcher {
         self.validate_mask_ptr(trg_ptr, trg_bytes)?;
         py.detach(|| {
             self.unsafe_compute_mask_ptr_inner_with_draft_tokens(trg_ptr, trg_bytes, draft_tokens)
-        });
-        Ok(())
-    }
-
-    fn compute_logit_bias(&mut self, py: Python<'_>) -> Cow<'_, [u8]> {
-        py.detach(|| {
-            let m = self.compute_mask_or_eos();
-            let mut res = vec![0u8; m.len()];
-            m.iter_set_entries(|i| res[i] = 200);
-            Cow::Owned(res)
         })
     }
 
-    fn compute_bitmask(&mut self, py: Python<'_>) -> Cow<'_, [u8]> {
+    fn compute_logit_bias(&mut self, py: Python<'_>) -> PyResult<Cow<'_, [u8]>> {
         py.detach(|| {
-            let m = self.compute_mask_or_eos();
+            let m = self.compute_mask_or_eos()?;
+            let mut res = vec![0u8; m.len()];
+            m.iter_set_entries(|i| res[i] = 200);
+            Ok(Cow::Owned(res))
+        })
+    }
+
+    fn compute_bitmask(&mut self, py: Python<'_>) -> PyResult<Cow<'_, [u8]>> {
+        py.detach(|| {
+            let m = self.compute_mask_or_eos()?;
             let words = &m.as_slice()[..m.len().div_ceil(32)];
             let mut bytes = vec![0u8; words.len() * 4];
             llguidance::toktrie::bytes::write_u32s_as_le_bytes(words, &mut bytes);
-            Cow::Owned(bytes)
+            Ok(Cow::Owned(bytes))
         })
     }
 
@@ -556,6 +606,10 @@ impl LLMatcher {
 
     fn get_error(&self) -> String {
         self.inner.get_error().unwrap_or_default()
+    }
+
+    fn get_parser_stats(&self) -> PyResult<String> {
+        serde_json::to_string(self.inner.parser_stats().map_err(val_error)?).map_err(val_error)
     }
 
     fn get_capture(&self, name: String) -> Option<Cow<'_, [u8]>> {

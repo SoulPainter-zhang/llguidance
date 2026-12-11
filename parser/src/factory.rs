@@ -42,6 +42,22 @@ impl ParserFactory {
         })
     }
 
+    pub fn new_with_slicer(
+        tok_env: &TokEnv,
+        inference_caps: InferenceCapabilities,
+        slicer: SlicedBiasComputer,
+    ) -> Self {
+        ParserFactory {
+            tok_env: tok_env.clone(),
+            slicer: Arc::new(slicer),
+            inference_caps,
+            stderr_log_level: 1,
+            buffer_log_level: 0,
+            limits: ParserLimits::default(),
+            perf_counters: Arc::new(ParserPerfCounters::default()),
+        }
+    }
+
     pub fn perf_counters(&self) -> Arc<ParserPerfCounters> {
         self.perf_counters.clone()
     }

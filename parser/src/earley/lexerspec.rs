@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use derivre::{raw::ExprSet, ExprRef, HashMap, JsonQuoteOptions, RegexAst, RegexBuilder};
 use std::{fmt::Debug, hash::Hash, ops::RangeInclusive};
 use toktrie::{bytes::limit_bytes, SimpleVob, TokTrie, TokenId};
@@ -21,6 +21,7 @@ pub struct LexerSpec {
     int_ranges: Option<Box<HashMap<LexemeIdx, IntRanges>>>,
     pub regex_builder: RegexBuilder,
     pub no_forcing: bool,
+    pub model_tokenization: bool,
     pub allow_initial_skip: bool,
     pub num_extra_lexemes: usize,
     pub skip_by_class: Vec<LexemeIdx>,
@@ -32,6 +33,7 @@ pub struct LexerSpec {
     pub has_max_tokens: bool,
     pub has_temperature: bool,
     pub grammar_warnings: Vec<(String, usize)>,
+    byte_conjugated: bool,
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
@@ -143,6 +145,7 @@ impl LexerSpec {
             special_token_rx: None,
             regex_builder: RegexBuilder::new(),
             no_forcing: false,
+            model_tokenization: false,
             allow_initial_skip: false,
             num_extra_lexemes: 0,
             skip_by_class: Vec::new(),
@@ -152,7 +155,168 @@ impl LexerSpec {
             has_max_tokens: false,
             has_temperature: false,
             grammar_warnings: Vec::new(),
+            byte_conjugated: false,
         })
+    }
+
+    pub fn is_byte_conjugated(&self) -> bool {
+        self.byte_conjugated
+    }
+
+    /// Rebuild rx and compiled_rx in one fresh arena. Grammar-side lexeme IDs
+    /// and all semantic flags remain unchanged.
+    pub(crate) fn conjugated_byte_subset(
+        &self,
+        permutation: &crate::scheme3::BytePermutation,
+    ) -> Result<Self> {
+        ensure!(!self.byte_conjugated, "lexer is already byte-conjugated");
+        ensure!(
+            self.num_extra_lexemes == 0,
+            "extra lexemes must be added before conjugation"
+        );
+
+        let mut result = LexerSpec::new()?;
+        result.regex_builder.utf8(false).unicode(false);
+        result.no_forcing = self.no_forcing;
+        result.model_tokenization = self.model_tokenization;
+        result.allow_initial_skip = self.allow_initial_skip;
+        result.current_class = self.current_class;
+        result.grammar_warnings = self.grammar_warnings.clone();
+
+        for lexeme in &self.lexemes {
+            ensure!(
+                lexeme.token_ranges.is_empty(),
+                "token_ranges require direct-ID events"
+            );
+            ensure!(
+                lexeme.json_options.is_none(),
+                "JSON quoting must be lowered first"
+            );
+            let rx = crate::scheme3::conjugate_regex_ast(&lexeme.rx, permutation).with_context(
+                || format!("conjugating lexeme {} ({})", lexeme.idx.0, lexeme.name),
+            )?;
+            let spec = LexemeSpec {
+                idx: lexeme.idx,
+                single_set: lexeme.single_set.clone(),
+                name: lexeme.name.clone(),
+                rx,
+                class: lexeme.class,
+                compiled_rx: ExprRef::INVALID,
+                ends_at_eos: lexeme.ends_at_eos,
+                lazy: lexeme.lazy,
+                contextual: lexeme.contextual,
+                max_tokens: lexeme.max_tokens,
+                is_extra: lexeme.is_extra,
+                is_suffix: lexeme.is_suffix,
+                is_skip: lexeme.is_skip,
+                skip_repetition: lexeme.skip_repetition,
+                json_options: None,
+                token_ranges: vec![],
+            };
+            let int_ranges = self
+                .int_ranges
+                .as_ref()
+                .and_then(|ranges| ranges.get(&lexeme.idx))
+                .cloned()
+                .map(|mut config| {
+                    config.conjugate_bytes(permutation);
+                    config
+                });
+            let idx = result.add_lexeme_spec_inner(spec, int_ranges)?;
+            ensure!(idx == lexeme.idx, "conjugation changed lexeme numbering");
+        }
+
+        result.skip_by_class = self.skip_by_class.clone();
+        result.has_stop = self.has_stop;
+        result.has_max_tokens = self.has_max_tokens;
+        result.has_temperature = self.has_temperature;
+        result.byte_conjugated = true;
+        Ok(result)
+    }
+
+    /// Conjugate the fully lowered expression DAG after native JSON/Lark
+    /// compilation. Grammar nodes only contain lexeme IDs, so all expression
+    /// roots live here and are transformed atomically in one arena.
+    pub(crate) fn conjugated_compiled_bytes(
+        &self,
+        permutation: &crate::scheme3::BytePermutation,
+    ) -> Result<Self> {
+        ensure!(!self.byte_conjugated, "lexer is already byte-conjugated");
+        // Extra slicer lexemes are already native compiled roots. Conjugate
+        // them atomically with the grammar and preserve their trailing IDs.
+        let mut native_builder = self.regex_builder.clone();
+        let no_match = native_builder.mk(&RegexAst::NoMatch)?;
+        let mut roots = Vec::with_capacity(self.lexemes.len() + self.class_by_skip.len());
+        roots.extend(self.lexemes.iter().map(|lexeme| {
+            if lexeme.token_ranges.is_empty() || !matches!(lexeme.rx, RegexAst::NoMatch) {
+                lexeme.compiled_rx
+            } else {
+                // Token IDs are out-of-band events in Scheme-3. Their lexeme
+                // metadata stays active, but no ordinary mixed byte sequence
+                // is allowed to match a legacy control regex.
+                no_match
+            }
+        }));
+        roots.extend(self.class_by_skip.keys().map(|(skip, _)| *skip));
+        let (regex_builder, mapped) =
+            native_builder.conjugate_bytes(&roots, permutation.forward())?;
+        let mapped_by_root: HashMap<_, _> = roots.into_iter().zip(mapped).collect();
+
+        let mut result = self.clone();
+        result.regex_builder = regex_builder;
+        for lexeme in &mut result.lexemes {
+            let native_root =
+                if lexeme.token_ranges.is_empty() || !matches!(lexeme.rx, RegexAst::NoMatch) {
+                    lexeme.compiled_rx
+                } else {
+                    no_match
+                };
+            let mapped = mapped_by_root[&native_root];
+            lexeme.rx = RegexAst::ExprRef(mapped);
+            lexeme.compiled_rx = mapped;
+            // JSON quoting was already applied in the original byte domain.
+            lexeme.json_options = None;
+        }
+        result.class_by_skip = self
+            .class_by_skip
+            .iter()
+            .map(|(&(skip, repetition), &class)| ((mapped_by_root[&skip], repetition), class))
+            .collect();
+        result.special_token_rx = None;
+        result.no_forcing |= self
+            .lexemes
+            .iter()
+            .any(|lexeme| !lexeme.token_ranges.is_empty());
+        if let Some(ranges) = &mut result.int_ranges {
+            for config in ranges.values_mut() {
+                config.conjugate_bytes(permutation);
+            }
+        }
+        result.byte_conjugated = true;
+        Ok(result)
+    }
+
+    /// Remove the legacy byte control channel for every out-of-band trie,
+    /// including a native (non-conjugated) grammar used as a differential oracle.
+    pub(crate) fn with_out_of_band_token_events(&self) -> Result<Self> {
+        ensure!(
+            !self.byte_conjugated,
+            "apply OOB lowering before conjugation"
+        );
+        let mut result = self.clone();
+        if self.has_token_ranges() {
+            let no_match = result.regex_builder.mk(&RegexAst::NoMatch)?;
+            for lexeme in &mut result.lexemes {
+                if !lexeme.token_ranges.is_empty() {
+                    lexeme.rx = RegexAst::ExprRef(no_match);
+                    lexeme.compiled_rx = no_match;
+                    lexeme.json_options = None;
+                }
+            }
+            result.no_forcing = true;
+        }
+        result.special_token_rx = None;
+        Ok(result)
     }
 
     pub fn render_warnings(&self) -> Vec<String> {
@@ -197,6 +361,10 @@ impl LexerSpec {
     }
 
     pub fn setup_lexeme_class_with_skip(&mut self, skip: SkipSpec) -> Result<LexemeClass> {
+        ensure!(
+            !self.byte_conjugated,
+            "cannot add a native skip class to a conjugated lexer"
+        );
         let SkipSpec {
             regex: skip,
             repetition: skip_repetition,
@@ -259,6 +427,12 @@ impl LexerSpec {
         self.lexeme_set(|lex| lex.ends_at_eos)
     }
 
+    pub fn has_token_ranges(&self) -> bool {
+        self.lexemes
+            .iter()
+            .any(|lexeme| !lexeme.token_ranges.is_empty())
+    }
+
     pub fn token_range_lexemes(&self, possible: &LexemeSet) -> Vec<&LexemeSpec> {
         let mut res = Vec::new();
         for idx in possible.iter() {
@@ -268,6 +442,30 @@ impl LexerSpec {
             }
         }
         res
+    }
+
+    pub(crate) fn literal_bytes(&self, idx: LexemeIdx) -> Option<Vec<u8>> {
+        fn compiled(exprs: &derivre::raw::ExprSet, rx: ExprRef) -> Option<Vec<u8>> {
+            match exprs.get(rx) {
+                derivre::Expr::EmptyString => Some(Vec::new()),
+                derivre::Expr::Byte(b) => Some(vec![b]),
+                derivre::Expr::ByteConcat(_, bytes, tail) => {
+                    let mut out = bytes.to_vec();
+                    if tail != ExprRef::EMPTY_STRING {
+                        out.extend(compiled(exprs, tail)?);
+                    }
+                    Some(out)
+                }
+                derivre::Expr::Concat(_, [a, b]) => {
+                    let mut out = compiled(exprs, a)?;
+                    out.extend(compiled(exprs, b)?);
+                    Some(out)
+                }
+                _ => None,
+            }
+        }
+        let lexeme = &self.lexemes[idx.as_usize()];
+        compiled(self.regex_builder.exprset(), lexeme.compiled_rx)
     }
 
     pub fn is_nullable(&self, idx: LexemeIdx) -> bool {
@@ -314,6 +512,10 @@ impl LexerSpec {
         mut spec: LexemeSpec,
         int_ranges: Option<IntRanges>,
     ) -> Result<LexemeIdx> {
+        ensure!(
+            !self.byte_conjugated,
+            "cannot append native lexemes to a conjugated lexer"
+        );
         let compiled = if !spec.token_ranges.is_empty() {
             if let Some(rx) = self.special_token_rx {
                 rx
@@ -492,7 +694,18 @@ impl LexerSpec {
     }
 
     pub fn add_extra_lexemes(&mut self, extra_lexemes: &[String]) {
-        assert!(self.num_extra_lexemes == 0);
+        if self.num_extra_lexemes != 0 {
+            assert!(
+                self.byte_conjugated
+                    && (extra_lexemes.is_empty() || extra_lexemes.len() == self.num_extra_lexemes),
+                "prepared slicer lexemes must be supplied by the matching native slicer"
+            );
+            return;
+        }
+        assert!(
+            !self.byte_conjugated || extra_lexemes.is_empty(),
+            "native slicer lexemes cannot be appended after conjugation"
+        );
         self.num_extra_lexemes = extra_lexemes.len();
         let lex0 = self.lexemes.len();
         for (idx, added) in extra_lexemes.iter().enumerate() {
@@ -558,6 +771,361 @@ impl LexerSpec {
     }
 }
 
+impl LexerSpec {
+    pub(crate) fn to_prepared_wire(
+        &self,
+        limits: &ParserLimits,
+    ) -> Result<crate::scheme3::wire::PreparedLexerSpecWire> {
+        use crate::scheme3::wire::{
+            GrammarWarningWire, IntRangesEntryWire, LexemeSpecWire, PreparedLexerSpecWire,
+            TokenRangeWire,
+        };
+
+        ensure!(
+            self.byte_conjugated,
+            "only a byte-conjugated lexer can be exported"
+        );
+        ensure!(
+            self.special_token_rx.is_none(),
+            "prepared lexer contains special_token_rx"
+        );
+        for (position, lexeme) in self.lexemes.iter().enumerate() {
+            ensure!(
+                lexeme.idx.as_usize() == position,
+                "lexeme indices are not continuous"
+            );
+            ensure!(
+                matches!(&lexeme.single_set, MatchingLexemes::One(idx) if *idx == lexeme.idx),
+                "lexeme {position} has an invalid single_set cache"
+            );
+            ensure!(
+                matches!(&lexeme.rx, RegexAst::ExprRef(rx) if *rx == lexeme.compiled_rx),
+                "lexeme {position} is not lowered to its compiled ExprRef"
+            );
+            ensure!(
+                lexeme.json_options.is_none(),
+                "prepared lexeme {position} has JSON options"
+            );
+        }
+
+        let lexemes = self
+            .lexemes
+            .iter()
+            .map(|lexeme| LexemeSpecWire {
+                idx: lexeme.idx.0,
+                name: lexeme.name.clone(),
+                class: lexeme.class.0,
+                compiled_rx: lexeme.compiled_rx.as_u32(),
+                ends_at_eos: lexeme.ends_at_eos,
+                lazy: lexeme.lazy,
+                contextual: lexeme.contextual,
+                max_tokens: lexeme.max_tokens,
+                is_extra: lexeme.is_extra,
+                is_suffix: lexeme.is_suffix,
+                is_skip: lexeme.is_skip,
+                skip_repetition: lexeme.skip_repetition,
+                token_ranges: lexeme
+                    .token_ranges
+                    .iter()
+                    .map(|range| TokenRangeWire {
+                        start: *range.start(),
+                        end: *range.end(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut int_ranges: Vec<_> = self
+            .int_ranges
+            .as_ref()
+            .into_iter()
+            .flat_map(|ranges| ranges.iter())
+            .map(|(&lexeme, config)| IntRangesEntryWire {
+                lexeme: lexeme.0,
+                config: config.to_wire(),
+            })
+            .collect();
+        // Hash iteration order must never affect artifact digests.
+        int_ranges.sort_by_key(|entry| entry.lexeme);
+        let wire = PreparedLexerSpecWire {
+            regex_builder: self.regex_builder.export_wire(),
+            lexemes,
+            num_extra_lexemes: self.num_extra_lexemes as u32,
+            int_ranges,
+            no_forcing: self.no_forcing,
+            model_tokenization: self.model_tokenization,
+            allow_initial_skip: self.allow_initial_skip,
+            skip_by_class: self.skip_by_class.iter().map(|idx| idx.0).collect(),
+            current_class: self.current_class.0,
+            has_stop: self.has_stop,
+            has_max_tokens: self.has_max_tokens,
+            has_temperature: self.has_temperature,
+            grammar_warnings: self
+                .grammar_warnings
+                .iter()
+                .map(|(message, count)| GrammarWarningWire {
+                    message: message.clone(),
+                    count: *count,
+                })
+                .collect(),
+            byte_conjugated: self.byte_conjugated,
+        };
+        Self::validate_prepared_wire(&wire, &self.regex_builder, limits)?;
+        Ok(wire)
+    }
+
+    pub(crate) fn from_prepared_wire(
+        wire: crate::scheme3::wire::PreparedLexerSpecWire,
+        limits: &ParserLimits,
+    ) -> Result<Self> {
+        let regex_builder = RegexBuilder::from_wire(&wire.regex_builder)?;
+        Self::validate_prepared_wire(&wire, &regex_builder, limits)?;
+        let crate::scheme3::wire::PreparedLexerSpecWire {
+            lexemes,
+            num_extra_lexemes,
+            int_ranges,
+            no_forcing,
+            model_tokenization,
+            allow_initial_skip,
+            skip_by_class,
+            current_class,
+            has_stop,
+            has_max_tokens,
+            has_temperature,
+            grammar_warnings,
+            ..
+        } = wire;
+        let lexemes = lexemes
+            .into_iter()
+            .map(|lexeme| {
+                let idx = LexemeIdx(lexeme.idx);
+                let compiled_rx = ExprRef::new(lexeme.compiled_rx);
+                LexemeSpec {
+                    idx,
+                    single_set: MatchingLexemes::One(idx),
+                    name: lexeme.name,
+                    rx: RegexAst::ExprRef(compiled_rx),
+                    class: LexemeClass(lexeme.class),
+                    compiled_rx,
+                    ends_at_eos: lexeme.ends_at_eos,
+                    lazy: lexeme.lazy,
+                    contextual: lexeme.contextual,
+                    max_tokens: lexeme.max_tokens,
+                    is_extra: lexeme.is_extra,
+                    is_suffix: lexeme.is_suffix,
+                    is_skip: lexeme.is_skip,
+                    skip_repetition: lexeme.skip_repetition,
+                    json_options: None,
+                    token_ranges: lexeme
+                        .token_ranges
+                        .into_iter()
+                        .map(|range| range.start..=range.end)
+                        .collect(),
+                }
+            })
+            .collect();
+        let mut ranges = HashMap::default();
+        for entry in int_ranges {
+            let config = IntRanges::from_wire(entry.config)?;
+            ranges.insert(LexemeIdx(entry.lexeme), config);
+        }
+        let int_ranges = if ranges.is_empty() {
+            None
+        } else {
+            Some(Box::new(ranges))
+        };
+        Ok(Self {
+            lexemes,
+            int_ranges,
+            regex_builder,
+            no_forcing,
+            model_tokenization,
+            allow_initial_skip,
+            num_extra_lexemes: num_extra_lexemes as usize,
+            skip_by_class: skip_by_class.into_iter().map(LexemeIdx).collect(),
+            // This map only interns native skip ASTs during grammar construction.
+            class_by_skip: HashMap::default(),
+            current_class: LexemeClass(current_class),
+            special_token_rx: None,
+            has_stop,
+            has_max_tokens,
+            has_temperature,
+            grammar_warnings: grammar_warnings
+                .into_iter()
+                .map(|warning| (warning.message, warning.count))
+                .collect(),
+            byte_conjugated: true,
+        })
+    }
+
+    fn validate_prepared_wire(
+        wire: &crate::scheme3::wire::PreparedLexerSpecWire,
+        regex_builder: &RegexBuilder,
+        limits: &ParserLimits,
+    ) -> Result<()> {
+        use crate::scheme3::wire::{
+            check_wire_string, MAX_WIRE_REGEX_NODES, MAX_WIRE_TOKEN_RANGES, MAX_WIRE_WARNINGS,
+        };
+
+        ensure!(wire.byte_conjugated, "wire lexer is not byte-conjugated");
+        ensure!(!wire.lexemes.is_empty(), "prepared lexer has no lexemes");
+        ensure!(wire.lexemes.len() <= u32::MAX as usize);
+        ensure!(
+            (wire.num_extra_lexemes as usize) <= wire.lexemes.len(),
+            "invalid extra lexeme count"
+        );
+        ensure!(
+            wire.lexemes.len() <= limits.max_lexer_states,
+            "too many lexemes for max_lexer_states"
+        );
+        ensure!(
+            regex_builder.exprset().len() <= MAX_WIRE_REGEX_NODES,
+            "regex DAG exceeds the wire node limit"
+        );
+        let num_classes = wire.skip_by_class.len();
+        ensure!(
+            num_classes > 0 && num_classes <= 256,
+            "invalid skip class count"
+        );
+        ensure!(
+            num_classes <= wire.lexemes.len(),
+            "more skip classes than lexemes"
+        );
+        ensure!(
+            (wire.current_class as usize) < num_classes,
+            "invalid current_class"
+        );
+        ensure!(
+            wire.grammar_warnings.len() <= MAX_WIRE_WARNINGS,
+            "too many grammar warnings"
+        );
+        let mut warning_bytes = 0usize;
+        for warning in &wire.grammar_warnings {
+            ensure!(warning.count > 0, "grammar warning has zero count");
+            check_wire_string(&warning.message, "grammar warning")?;
+            warning_bytes = warning_bytes.saturating_add(warning.message.len());
+        }
+        ensure!(
+            warning_bytes <= 16 * 1024 * 1024,
+            "grammar warnings are too large"
+        );
+
+        let mut num_token_ranges = 0usize;
+        for (position, lexeme) in wire.lexemes.iter().enumerate() {
+            ensure!(
+                lexeme.idx as usize == position,
+                "lexeme indices are not continuous"
+            );
+            ensure!(
+                !lexeme.name.is_empty(),
+                "lexeme {position} has an empty name"
+            );
+            check_wire_string(&lexeme.name, "lexeme name")?;
+            ensure!(
+                (lexeme.class as usize) < num_classes,
+                "lexeme {position} has invalid class"
+            );
+            let compiled = ExprRef::new(lexeme.compiled_rx);
+            ensure!(
+                regex_builder.exprset().is_valid(compiled),
+                "lexeme {position} has invalid compiled ExprRef {}",
+                lexeme.compiled_rx
+            );
+            let extra_start = wire.lexemes.len() - wire.num_extra_lexemes as usize;
+            ensure!(
+                lexeme.is_extra == (position >= extra_start),
+                "extra lexemes must form the declared trailing section"
+            );
+            ensure!(
+                lexeme.is_skip || matches!(lexeme.skip_repetition, SkipRepetition::Unbounded),
+                "non-skip lexeme {position} has skip repetition metadata"
+            );
+            ensure!(
+                !lexeme.ends_at_eos || wire.has_stop,
+                "has_stop omits an EOS lexeme"
+            );
+            ensure!(
+                lexeme.max_tokens == usize::MAX || wire.has_max_tokens,
+                "has_max_tokens omits a bounded lexeme"
+            );
+            num_token_ranges = num_token_ranges.saturating_add(lexeme.token_ranges.len());
+            for range in &lexeme.token_ranges {
+                ensure!(
+                    range.start <= range.end,
+                    "invalid token range in lexeme {position}"
+                );
+            }
+            if !lexeme.token_ranges.is_empty() {
+                ensure!(wire.no_forcing, "token ranges require no_forcing");
+                ensure!(!lexeme.is_skip, "skip lexeme cannot have token ranges");
+            }
+        }
+        ensure!(
+            num_token_ranges <= MAX_WIRE_TOKEN_RANGES,
+            "too many token ranges"
+        );
+
+        let mut class_skip = vec![None; num_classes];
+        for (class, &skip) in wire.skip_by_class.iter().enumerate() {
+            let lexeme = wire
+                .lexemes
+                .get(skip as usize)
+                .ok_or_else(|| anyhow::anyhow!("invalid skip lexeme ID {skip}"))?;
+            ensure!(class_skip[class].is_none(), "duplicate skip lexeme {skip}");
+            ensure!(
+                lexeme.is_skip,
+                "skip_by_class[{class}] references a non-skip lexeme"
+            );
+            ensure!(lexeme.class as usize == class, "skip lexeme class mismatch");
+            ensure!(
+                lexeme.token_ranges.is_empty(),
+                "skip lexeme has token ranges"
+            );
+            class_skip[class] = Some(skip);
+        }
+        for lexeme in &wire.lexemes {
+            if lexeme.is_skip {
+                ensure!(
+                    class_skip[lexeme.class as usize] == Some(lexeme.idx),
+                    "skip lexeme {} is absent from skip_by_class",
+                    lexeme.idx
+                );
+            }
+        }
+
+        ensure!(
+            wire.int_ranges.len() <= wire.lexemes.len(),
+            "too many int_ranges entries"
+        );
+        let mut previous = None;
+        for entry in &wire.int_ranges {
+            let lexeme = wire
+                .lexemes
+                .get(entry.lexeme as usize)
+                .ok_or_else(|| anyhow::anyhow!("invalid int_ranges lexeme ID {}", entry.lexeme))?;
+            ensure!(
+                previous.is_none_or(|old| old < entry.lexeme),
+                "int_ranges entries must be strictly increasing by lexeme ID"
+            );
+            previous = Some(entry.lexeme);
+            ensure!(
+                lexeme.token_ranges.is_empty(),
+                "int_ranges lexeme has token ranges"
+            );
+            ensure!(!lexeme.is_skip, "skip lexeme cannot have int_ranges");
+            ensure!(
+                ExprRef::new(lexeme.compiled_rx) == ExprRef::NO_MATCH,
+                "int_ranges placeholder must compile to NoMatch"
+            );
+            let config = IntRanges::from_wire(entry.config.clone())?;
+            ensure!(
+                config.has_byte_alphabet(),
+                "conjugated int_ranges lexeme {} lacks byte_alphabet",
+                entry.lexeme
+            );
+        }
+        Ok(())
+    }
+}
 impl Debug for LexerSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "LexerSpec {{ lexemes: [")?;

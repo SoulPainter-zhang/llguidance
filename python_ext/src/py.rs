@@ -508,6 +508,6 @@ pub(crate) fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-fn val_error(e: impl Display) -> PyErr {
+pub(crate) fn val_error(e: impl Display) -> PyErr {
     PyValueError::new_err(format!("{e}"))
 }

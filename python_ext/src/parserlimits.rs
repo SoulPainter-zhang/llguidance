@@ -22,7 +22,7 @@ impl LLParserLimits {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, max_items_in_row=None, initial_lexer_fuel=None, step_lexer_fuel=None,
         step_max_items=None, max_lexer_states=None, max_grammar_size=None, precompute_large_lexemes=None,
-        verbose_errors=None))]
+        verbose_errors=None, max_direct_tail_states=None, max_direct_tail_depth=None))]
     fn new(
         max_items_in_row: Option<usize>,
         initial_lexer_fuel: Option<u64>,
@@ -32,6 +32,8 @@ impl LLParserLimits {
         max_grammar_size: Option<usize>,
         precompute_large_lexemes: Option<bool>,
         verbose_errors: Option<bool>,
+        max_direct_tail_states: Option<usize>,
+        max_direct_tail_depth: Option<usize>,
     ) -> Self {
         let mut inner = ParserLimits::default();
         if let Some(v) = max_items_in_row {
@@ -57,6 +59,12 @@ impl LLParserLimits {
         }
         if let Some(v) = verbose_errors {
             inner.verbose_errors = v;
+        }
+        if let Some(v) = max_direct_tail_states {
+            inner.max_direct_tail_states = v;
+        }
+        if let Some(v) = max_direct_tail_depth {
+            inner.max_direct_tail_depth = v;
         }
         Self { inner }
     }
@@ -99,6 +107,16 @@ impl LLParserLimits {
     #[getter]
     fn verbose_errors(&self) -> bool {
         self.inner.verbose_errors
+    }
+
+    #[getter]
+    fn max_direct_tail_states(&self) -> usize {
+        self.inner.max_direct_tail_states
+    }
+
+    #[getter]
+    fn max_direct_tail_depth(&self) -> usize {
+        self.inner.max_direct_tail_depth
     }
 
     fn __str__(&self) -> String {

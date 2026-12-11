@@ -126,6 +126,9 @@ pub struct TokTrie {
     max_token_len: usize,
     eos_tokens: Vec<TokenId>,
     sorted_vocab: Vec<u32>,
+    // None preserves the historical in-band 0xFF protocol. Some(...) is a
+    // bit-set indexed by token ID, so ordinary tokens may contain any byte.
+    out_of_band_special_tokens: Option<Vec<bool>>,
 }
 
 #[derive(Clone, Copy, Zeroable, Pod)]
@@ -245,9 +248,34 @@ impl TokTrie {
             max_token_len,
             eos_tokens: vec![info.tok_eos],
             sorted_vocab,
+            out_of_band_special_tokens: None,
         };
         r.validate();
         r
+    }
+
+    /// Use token IDs, rather than a physical 0xFF prefix, to identify special tokens.
+    ///
+    /// This mode is required when token bytes are transformed by an arbitrary byte
+    /// bijection: an ordinary transformed token may start with 0xFF. An empty ID
+    /// list is meaningful and puts the whole vocabulary in raw-byte mode.
+    pub fn with_out_of_band_special_tokens(mut self, special_ids: &[TokenId]) -> Self {
+        let mut flags = vec![false; self.vocab_size()];
+        for &id in special_ids {
+            assert!(
+                (id as usize) < flags.len(),
+                "special token ID {id} is out of range (vocab_size={})",
+                flags.len()
+            );
+            flags[id as usize] = true;
+        }
+        self.out_of_band_special_tokens = Some(flags);
+        self
+    }
+
+    /// Whether this trie uses the legacy in-band 0xFF special-token protocol.
+    pub fn uses_in_band_special_tokens(&self) -> bool {
+        self.out_of_band_special_tokens.is_none()
     }
 
     pub fn filter(&self, filter: &SimpleVob) -> Self {
@@ -297,6 +325,7 @@ impl TokTrie {
             max_token_len,
             eos_tokens: self.eos_tokens.clone(),
             sorted_vocab: self.sorted_vocab.clone(),
+            out_of_band_special_tokens: self.out_of_band_special_tokens.clone(),
         };
         r.validate();
         r
@@ -463,7 +492,10 @@ impl TokTrie {
         } else {
             // format!("{:?}[{}]", self.token_str(idx), idx)
             let bytes = self.token(idx);
-            if bytes.len() > 1 && bytes[0] == TokTrie::SPECIAL_TOKEN_MARKER {
+            if self.is_special_token(idx)
+                && bytes.len() > 1
+                && bytes[0] == TokTrie::SPECIAL_TOKEN_MARKER
+            {
                 String::from_utf8_lossy(&bytes[1..]).to_string()
             } else {
                 let s = String::from_utf8_lossy(bytes);
@@ -492,7 +524,7 @@ impl TokTrie {
 
     pub fn token_len(&self, idx: u32) -> usize {
         let t = self.token(idx);
-        if t.is_empty() || t[0] == TokTrie::SPECIAL_TOKEN_MARKER {
+        if t.is_empty() || self.is_special_token(idx) {
             let mut idx = idx;
             let mut len = 1;
             while idx >= 10 {
@@ -528,9 +560,13 @@ impl TokTrie {
                 if include_special {
                     res.extend_from_slice(format!("<[{tok}]>").as_bytes());
                 }
-            } else if t[0] == TokTrie::SPECIAL_TOKEN_MARKER {
+            } else if self.is_special_token(tok) {
                 if include_special {
-                    res.extend_from_slice(&t[1..]);
+                    if self.uses_in_band_special_tokens() {
+                        res.extend_from_slice(&t[1..]);
+                    } else {
+                        res.extend_from_slice(t);
+                    }
                 }
             } else {
                 res.extend_from_slice(t);
@@ -550,7 +586,7 @@ impl TokTrie {
         let mut res = Vec::with_capacity(tokens.len() * 6 + 32); // approximately
         for &tok in tokens {
             let t = self.token(tok);
-            if t.is_empty() || t[0] == TokTrie::SPECIAL_TOKEN_MARKER {
+            if t.is_empty() || self.is_special_token(tok) {
                 res.push(TokTrie::SPECIAL_TOKEN_MARKER);
                 res.extend_from_slice(format!("[{tok}]").as_bytes());
             } else {
@@ -565,6 +601,11 @@ impl TokTrie {
     }
 
     pub fn decode_raw_to_decode(&self, bytes: &[u8]) -> Vec<u8> {
+        // With out-of-band special identities, every 0xFF in this byte stream is
+        // ordinary data. Special events must be carried separately by token ID.
+        if !self.uses_in_band_special_tokens() {
+            return bytes.to_vec();
+        }
         let mut res = Vec::new();
         let mut idx = 0;
         while idx < bytes.len() {
@@ -585,19 +626,51 @@ impl TokTrie {
     }
 
     pub fn is_special_token(&self, tok: TokenId) -> bool {
-        let bytes = self.token(tok);
-        !bytes.is_empty() && bytes[0] == TokTrie::SPECIAL_TOKEN_MARKER
+        if let Some(flags) = &self.out_of_band_special_tokens {
+            flags.get(tok as usize).copied().unwrap_or(false)
+        } else {
+            let bytes = self.token(tok);
+            !bytes.is_empty() && bytes[0] == TokTrie::SPECIAL_TOKEN_MARKER
+        }
     }
 
     pub fn get_special_token(&self, name: &str) -> Option<TokenId> {
+        if self.out_of_band_special_tokens.is_some() {
+            // OOB identity is carried by the token ID. Real OOB artifacts keep
+            // the display name as raw token bytes and do not insert a legacy
+            // 0xFF marker into the trie. Prefer an exact raw-name match, while
+            // retaining compatibility with OOB tries built from legacy words.
+            let mut legacy_match = None;
+            for id in 0..self.vocab_size() as TokenId {
+                if !self.is_special_token(id) {
+                    continue;
+                }
+                let bytes = self.token(id);
+                if bytes == name.as_bytes() {
+                    return Some(id);
+                }
+                if bytes.first() == Some(&TokTrie::SPECIAL_TOKEN_MARKER)
+                    && &bytes[1..] == name.as_bytes()
+                {
+                    legacy_match = Some(id);
+                }
+            }
+            return legacy_match;
+        }
         self.child_at_byte(self.root(), TokTrie::SPECIAL_TOKEN_MARKER)
             .and_then(|n| {
                 self.child_at_bytes(n, name.as_bytes())
                     .and_then(|n| n.token_id())
+                    .filter(|&id| self.is_special_token(id))
             })
     }
 
     pub fn get_special_tokens(&self) -> Vec<TokenId> {
+        if self.out_of_band_special_tokens.is_some() {
+            return (0..self.vocab_size() as TokenId)
+                .filter(|&id| self.is_special_token(id))
+                .collect();
+        }
         let mut res = Vec::new();
         let pref_node = self
             .child_at_byte(self.root(), TokTrie::SPECIAL_TOKEN_MARKER)

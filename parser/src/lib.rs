@@ -58,6 +58,7 @@ pub use logging::Logger;
 
 pub use derivre;
 pub use derivre::{HashMap, HashSet};
+pub const VERSION: &str = concat!("llguidance@", env!("CARGO_PKG_VERSION"));
 
 pub mod ffi;
 #[cfg(feature = "rayon")]
@@ -68,6 +69,7 @@ mod json;
 #[cfg(feature = "jsonschema_validation")]
 mod json_validation;
 mod regex_rewrite;
+pub mod scheme3;
 pub mod substring;
 pub use grammar_builder::{GrammarBuilder, NodeRef};
 pub use json::compiler::JsonCompileOptions;

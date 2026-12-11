@@ -51,6 +51,13 @@ impl From<SimpleVob> for Vec<u32> {
     }
 }
 
+impl From<Vec<u32>> for SimpleVob {
+    fn from(data: Vec<u32>) -> Self {
+        let size = data.len() * BITS;
+        Self { data, size }
+    }
+}
+
 const BITS: usize = 32;
 
 // Compile-time assertion: BITS must be 32 because the implementation uses Vec<u32>
@@ -66,6 +73,11 @@ impl SimpleVob {
             data: Vec::new(),
             size: 0,
         }
+    }
+
+    pub fn from_words(data: Vec<u32>, size: usize) -> Self {
+        assert!(data.len() == size.div_ceil(BITS));
+        Self { data, size }
     }
 
     pub fn from_slice(bits: &[bool]) -> Self {

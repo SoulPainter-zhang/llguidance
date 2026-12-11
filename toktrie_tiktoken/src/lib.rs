@@ -96,6 +96,18 @@ impl TikTokenBPE {
         self.tok_trie = self.tok_trie.with_eos_tokens(tokens);
     }
 
+    /// Restricts special tokens to explicit out-of-band token-ID events.
+    pub fn set_out_of_band_special_tokens(&mut self, tokens: &[TokenId]) {
+        self.tok_trie = self
+            .tok_trie
+            .clone()
+            .with_out_of_band_special_tokens(tokens);
+    }
+
+    pub fn trie(&self) -> &TokTrie {
+        &self.tok_trie
+    }
+
     /// Wraps this tokenizer in an `Arc`, returning a [`TokEnv`].
     pub fn to_env(self) -> TokEnv {
         Arc::new(self)

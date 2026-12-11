@@ -405,6 +405,47 @@ impl Display for ParamCond {
 }
 
 impl Grammar {
+    pub(crate) fn has_captures(&self) -> bool {
+        self.symbols.iter().any(|symbol| {
+            symbol.props.capture_name.is_some() || symbol.props.stop_capture_name.is_some()
+        })
+    }
+
+    pub(crate) fn has_gen_grammar(&self) -> bool {
+        self.symbols
+            .iter()
+            .any(|symbol| symbol.gen_grammar.is_some())
+    }
+
+    pub(crate) fn has_recursion(&self) -> bool {
+        fn visit(node: usize, graph: &[Vec<usize>], marks: &mut [u8]) -> bool {
+            if marks[node] == 1 {
+                return true;
+            }
+            if marks[node] == 2 {
+                return false;
+            }
+            marks[node] = 1;
+            for &next in &graph[node] {
+                if visit(next, graph, marks) {
+                    return true;
+                }
+            }
+            marks[node] = 2;
+            false
+        }
+        let mut graph = vec![Vec::new(); self.symbols.len()];
+        for symbol in &self.symbols {
+            for rule in &symbol.rules {
+                for (rhs, _) in &rule.rhs {
+                    graph[symbol.idx.as_usize()].push(rhs.as_usize());
+                }
+            }
+        }
+        let mut marks = vec![0; self.symbols.len()];
+        (0..self.symbols.len()).any(|idx| visit(idx, &graph, &mut marks))
+    }
+
     pub fn new(name: Option<String>) -> Self {
         Grammar {
             name,
@@ -997,6 +1038,295 @@ impl Grammar {
     }
 }
 
+impl Grammar {
+    pub(crate) fn to_wire(
+        &self,
+        num_lexemes: usize,
+        num_classes: usize,
+        limits: &ParserLimits,
+    ) -> Result<crate::scheme3::wire::GrammarWire> {
+        use crate::scheme3::wire::{
+            GenGrammarOptionsWire, GrammarWire, ParamCondWire, ParamExprWire, RhsSymbolWire,
+            RuleWire, SymbolPropsWire, SymbolWire,
+        };
+
+        let mut symbols = Vec::with_capacity(self.symbols.len());
+        for symbol in &self.symbols {
+            let props = SymbolPropsWire {
+                max_tokens: symbol.props.max_tokens,
+                capture_name: symbol.props.capture_name.clone(),
+                stop_capture_name: symbol.props.stop_capture_name.clone(),
+                temperature: symbol.props.temperature,
+                grammar_id: symbol.props.grammar_id.as_usize().try_into()?,
+                is_start: symbol.props.is_start,
+                parametric: symbol.props.parametric,
+            };
+            let rules = symbol
+                .rules
+                .iter()
+                .map(|rule| {
+                    Ok(RuleWire {
+                        lhs: rule.lhs.0,
+                        rhs: rule
+                            .rhs
+                            .iter()
+                            .map(|(symbol, param)| RhsSymbolWire {
+                                symbol: symbol.0,
+                                param: ParamExprWire::from_native(param),
+                            })
+                            .collect(),
+                        condition: ParamCondWire::from_native(&rule.condition)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            symbols.push(SymbolWire {
+                idx: symbol.idx.0,
+                name: symbol.name.clone(),
+                lexeme: symbol.lexeme.map(|lexeme| lexeme.0),
+                gen_grammar: symbol
+                    .gen_grammar
+                    .as_ref()
+                    .map(GenGrammarOptionsWire::from_native),
+                rules,
+                props,
+            });
+        }
+        let wire = GrammarWire {
+            name: self.name.clone(),
+            parametric: self.parametric,
+            symbols,
+        };
+        Self::validate_wire(&wire, num_lexemes, num_classes, limits)?;
+        Ok(wire)
+    }
+
+    pub(crate) fn from_wire(
+        wire: crate::scheme3::wire::GrammarWire,
+        num_lexemes: usize,
+        num_classes: usize,
+        limits: &ParserLimits,
+    ) -> Result<Self> {
+        Self::validate_wire(&wire, num_lexemes, num_classes, limits)?;
+
+        let mut grammar = Grammar::new(wire.name.clone());
+        for symbol in &wire.symbols {
+            let props = SymbolProps {
+                max_tokens: symbol.props.max_tokens,
+                capture_name: symbol.props.capture_name.clone(),
+                stop_capture_name: symbol.props.stop_capture_name.clone(),
+                temperature: symbol.props.temperature,
+                grammar_id: LexemeClass::new(symbol.props.grammar_id as usize),
+                is_start: symbol.props.is_start,
+                parametric: symbol.props.parametric,
+            };
+            let idx = grammar.fresh_symbol_ext(&symbol.name, props);
+            ensure!(
+                idx.as_usize() == symbol.idx as usize,
+                "symbol index changed"
+            );
+            ensure!(
+                grammar.sym_name(idx) == symbol.name.as_str(),
+                "symbol name changed"
+            );
+        }
+
+        // Install metadata after every symbol exists, then validate rules through
+        // the same entry point used by native grammar construction.
+        for symbol in &wire.symbols {
+            let idx = SymIdx(symbol.idx);
+            if let Some(lexeme) = symbol.lexeme {
+                grammar.check_empty_symbol(idx)?;
+                grammar.sym_data_mut(idx).lexeme = Some(LexemeIdx(lexeme));
+            }
+            if let Some(options) = &symbol.gen_grammar {
+                grammar.check_empty_symbol(idx)?;
+                grammar.sym_data_mut(idx).gen_grammar = Some(options.clone().into_native());
+            }
+        }
+        for symbol in &wire.symbols {
+            for rule in &symbol.rules {
+                let rhs = rule
+                    .rhs
+                    .iter()
+                    .map(|element| Ok((SymIdx(element.symbol), element.param.into_native()?)))
+                    .collect::<Result<Vec<_>>>()?;
+                grammar.add_rule_ext(
+                    SymIdx(rule.lhs),
+                    rule.condition.clone().into_native()?,
+                    rhs,
+                )?;
+            }
+        }
+        ensure!(grammar.symbol_by_name.len() == wire.symbols.len());
+        ensure!(grammar.parametric == wire.parametric);
+        Ok(grammar)
+    }
+
+    fn validate_wire(
+        wire: &crate::scheme3::wire::GrammarWire,
+        num_lexemes: usize,
+        num_classes: usize,
+        limits: &ParserLimits,
+    ) -> Result<()> {
+        use crate::scheme3::wire::{
+            check_wire_string, ParamCondWire, ParamExprWire, MAX_WIRE_GRAMMAR_RULES,
+            MAX_WIRE_RHS_ELEMENTS,
+        };
+        use crate::HashSet;
+
+        ensure!(
+            !wire.symbols.is_empty(),
+            "grammar must contain a start symbol"
+        );
+        ensure!(
+            wire.symbols.len() <= limits.max_grammar_size,
+            "grammar has {} symbols, exceeding max_grammar_size={}",
+            wire.symbols.len(),
+            limits.max_grammar_size
+        );
+        ensure!(wire.symbols.len() <= u32::MAX as usize);
+        ensure!(
+            num_classes > 0 && num_classes <= 256,
+            "invalid lexer class count"
+        );
+        if let Some(name) = &wire.name {
+            check_wire_string(name, "grammar name")?;
+        }
+        let num_rules = wire.symbols.iter().try_fold(0usize, |total, symbol| {
+            total.checked_add(symbol.rules.len())
+        });
+        let num_rhs = wire.symbols.iter().try_fold(0usize, |total, symbol| {
+            symbol
+                .rules
+                .iter()
+                .try_fold(total, |total, rule| total.checked_add(rule.rhs.len()))
+        });
+        let Some(num_rules) = num_rules else {
+            bail!("grammar rule count overflows usize");
+        };
+        let Some(num_rhs) = num_rhs else {
+            bail!("grammar RHS size overflows usize");
+        };
+        let aggregate_limit = limits.max_grammar_size.saturating_mul(16);
+        ensure!(
+            num_rules <= MAX_WIRE_GRAMMAR_RULES && num_rules <= aggregate_limit,
+            "grammar contains too many rules: {num_rules}"
+        );
+        ensure!(
+            num_rhs <= MAX_WIRE_RHS_ELEMENTS && num_rhs <= aggregate_limit,
+            "grammar contains too many RHS elements: {num_rhs}"
+        );
+
+        let has_parametric = wire.symbols.iter().any(|symbol| symbol.props.parametric);
+        ensure!(
+            wire.parametric == has_parametric,
+            "grammar.parametric does not match its symbols"
+        );
+        let mut names = HashSet::default();
+        for (position, symbol) in wire.symbols.iter().enumerate() {
+            ensure!(
+                symbol.idx as usize == position,
+                "symbol indices are not continuous"
+            );
+            ensure!(
+                !symbol.name.is_empty(),
+                "symbol {position} has an empty name"
+            );
+            check_wire_string(&symbol.name, "symbol name")?;
+            ensure!(
+                names.insert(symbol.name.as_str()),
+                "duplicate symbol name: {}",
+                symbol.name
+            );
+            ensure!(
+                symbol.props.temperature.is_finite(),
+                "symbol {} has a non-finite temperature",
+                symbol.name
+            );
+            ensure!(
+                (symbol.props.grammar_id as usize) < num_classes,
+                "symbol {} references invalid lexer class {}",
+                symbol.name,
+                symbol.props.grammar_id
+            );
+            if let Some(name) = &symbol.props.capture_name {
+                check_wire_string(name, "capture name")?;
+            }
+            if let Some(name) = &symbol.props.stop_capture_name {
+                check_wire_string(name, "stop capture name")?;
+            }
+            if let Some(lexeme) = symbol.lexeme {
+                ensure!(
+                    (lexeme as usize) < num_lexemes,
+                    "symbol {} references invalid lexeme {lexeme}",
+                    symbol.name
+                );
+                ensure!(
+                    symbol.rules.is_empty(),
+                    "terminal symbol {} has rules",
+                    symbol.name
+                );
+                ensure!(
+                    symbol.gen_grammar.is_none(),
+                    "symbol {} is both terminal and nested grammar",
+                    symbol.name
+                );
+                ensure!(
+                    !symbol.props.parametric,
+                    "terminal symbol {} is parametric",
+                    symbol.name
+                );
+            }
+            if let Some(options) = &symbol.gen_grammar {
+                ensure!(
+                    !symbol.props.parametric,
+                    "nested grammar symbol {} is parametric",
+                    symbol.name
+                );
+                ensure!(
+                    options.temperature.is_none_or(f32::is_finite),
+                    "nested grammar has non-finite temperature"
+                );
+                let GrammarId::Name(name) = &options.grammar;
+                check_wire_string(name, "nested grammar name")?;
+                ensure!(
+                    symbol.rules.len() <= 1,
+                    "nested grammar symbol {} has multiple rules",
+                    symbol.name
+                );
+                if let Some(rule) = symbol.rules.first() {
+                    ensure!(
+                        matches!(rule.condition, ParamCondWire::True),
+                        "nested grammar link has a condition"
+                    );
+                    ensure!(
+                        rule.rhs.len() == 1,
+                        "nested grammar link must have one RHS symbol"
+                    );
+                    ensure!(
+                        matches!(rule.rhs[0].param, ParamExprWire::Null),
+                        "nested grammar link has a parameter"
+                    );
+                }
+            }
+            for rule in &symbol.rules {
+                ensure!(
+                    rule.lhs == symbol.idx,
+                    "rule LHS does not match its containing symbol"
+                );
+                for element in &rule.rhs {
+                    ensure!(
+                        (element.symbol as usize) < wire.symbols.len(),
+                        "rule RHS references invalid symbol {}",
+                        element.symbol
+                    );
+                    let _ = element.param.into_native()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 impl Debug for Grammar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.to_string(None))

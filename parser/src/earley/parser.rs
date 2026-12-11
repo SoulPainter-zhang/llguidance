@@ -181,6 +181,7 @@ struct Row {
     lexer_start_state: StateID,
 
     lexeme_idx: MatchingLexemesIdx,
+    active_token_ranges: Vec<LexemeIdx>,
 }
 
 impl Row {
@@ -359,6 +360,7 @@ struct ParserState {
     trie_lexer_stack: usize,
     trie_grammar_stack: usize,
     captures: Captures,
+    capture_ends: Vec<usize>,
     special_token_marker_token: TokenId,
 
     // These are updated also in speculative mode.
@@ -383,6 +385,7 @@ struct ParserState {
     byte_to_token_idx: Vec<u32>,
 
     last_force_bytes_len: usize,
+    last_token_event_bytes: usize,
 
     stats: ParserStats,
     perf_counters: Arc<ParserPerfCounters>,
@@ -487,6 +490,13 @@ impl Scratch {
             grammar_stack_ptr: self.push_grm_top,
             lexer_start_state,
             lexeme_idx: self.push_lexeme_idx,
+            active_token_ranges: self
+                .grammar
+                .lexer_spec()
+                .token_range_lexemes(&self.push_allowed_lexemes)
+                .iter()
+                .map(|spec| spec.idx)
+                .collect(),
         }
     }
 
@@ -603,6 +613,8 @@ macro_rules! ensure_internal {
     };
 }
 
+mod out_of_band;
+
 impl ParserState {
     #[inline(always)]
     fn is_cancelled(&self) -> bool {
@@ -671,6 +683,7 @@ impl ParserState {
             rows_valid_end: 0,
             row_infos: vec![],
             captures: Captures::new(),
+            capture_ends: Vec::new(),
             scratch,
             stats: ParserStats::default(),
             metrics: ParserMetrics::default(),
@@ -681,6 +694,7 @@ impl ParserState {
             byte_to_token_idx: vec![],
             bytes: vec![],
             last_force_bytes_len: usize::MAX,
+            last_token_event_bytes: 0,
             max_all_items: usize::MAX,
             limits,
             backtrack_byte_count: 0,
@@ -829,21 +843,109 @@ impl ParserState {
 
         self.stats.lexer_cost = self.lexer().dfa.total_fuel_spent();
 
-        // The SPECIAL_TOKEN_MARKER should never be allowed by itself
-        if self.special_token_marker_token != INVALID_TOKEN {
+        // The legacy in-band marker should never be allowed by itself. In
+        // out-of-band mode an ordinary single-byte 0xFF token is real data.
+        if self.tok_env.tok_trie().uses_in_band_special_tokens()
+            && self.special_token_marker_token != INVALID_TOKEN
+        {
             set.disallow_token(self.special_token_marker_token);
         }
 
         if start.is_empty() {
             self.run_speculative("token_ranges", |state| {
-                if state.flush_lexer() {
-                    for spec in state.token_range_lexemes() {
+                let flushed = state.flush_lexer();
+                let out_of_band = !state.tok_env.tok_trie().uses_in_band_special_tokens();
+                let special_ids = if out_of_band {
+                    state.tok_env.tok_trie().get_special_tokens()
+                } else {
+                    Vec::new()
+                };
+                let specs = if flushed {
+                    state.token_range_lexemes()
+                } else {
+                    Vec::new()
+                };
+                for id in special_ids {
+                    if !specs.iter().any(|spec| spec.contains_token(id)) {
+                        set.disallow_token(id);
+                    }
+                }
+                if flushed {
+                    for spec in specs {
+                        let dual_literal = if spec.compiled_rx == derivre::ExprRef::NO_MATCH {
+                            None
+                        } else {
+                            state
+                                .lexer_spec()
+                                .regex_builder
+                                .exprset()
+                                .exact_literal_bytes(spec.compiled_rx)
+                        };
+                        let direct_numeric_frame = dual_literal.as_ref().is_some_and(|literal| {
+                            literal.first() == Some(&TokTrie::SPECIAL_TOKEN_MARKER)
+                                && parse_numeric_token(&literal[1..]).is_some_and(|(len, id)| {
+                                    len + 1 == literal.len() && spec.contains_token(id)
+                                })
+                        });
+                        // Only an exact quoted literal has a dual ordinary/special
+                        // interpretation. A nonliteral direct-ID range remains
+                        // eligible even when ordinary continuations coexist.
+                        if dual_literal.is_some()
+                            && !direct_numeric_frame
+                            && !state.lexer_spec().model_tokenization
+                        {
+                            // Stock exposes a quoted special ID only when its
+                            // literal is the sole ordinary continuation.
+                            let mut compatible = true;
+                            let mut ordinary_prefixes = Vec::new();
+                            if let Some(literal) = dual_literal.as_ref() {
+                                set.iter_set_entries(|token| {
+                                    let id = token as TokenId;
+                                    if state.tok_env.tok_trie().is_special_token(id) {
+                                        return;
+                                    }
+                                    let bytes = state.tok_env.tok_trie().decode_raw(&[id]);
+                                    if !bytes.is_empty() {
+                                        if literal.starts_with(&bytes) || bytes.starts_with(literal)
+                                        {
+                                            ordinary_prefixes.push(id);
+                                        } else {
+                                            compatible = false;
+                                        }
+                                    }
+                                });
+                            } else {
+                                compatible = false;
+                            }
+                            if compatible {
+                                // A direct-ID event and its ordinary literal
+                                // prefixes are simultaneous native choices.
+                                // Keep the DFA-computed ordinary tokens; the
+                                // direct event must not narrow them to a
+                                // singleton special-token mask.
+                            }
+                            if !compatible {
+                                for range in &spec.token_ranges {
+                                    for id in range.clone() {
+                                        set.disallow_token(id);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                         for range in &spec.token_ranges {
                             set.allow_range(range.clone());
                         }
                     }
                 }
             });
+        } else if !self.tok_env.tok_trie().uses_in_band_special_tokens() {
+            // A pending forced-byte prefix is data, not a direct-ID event.
+            // Raw OOB special display names must not become ordinary text
+            // candidates merely because they happen to match the native DFA.
+            for id in self.tok_env.tok_trie().get_special_tokens() {
+                set.disallow_token(id);
+            }
         }
 
         let eos = computer.trie().eos_token();
@@ -1081,7 +1183,23 @@ impl ParserState {
         Ok(())
     }
 
-    pub fn validate_tokens(&mut self, tokens: &[TokenId]) -> usize {
+    /// Apply one of two explicitly separated token-event protocols.
+    /// Native keeps the legacy byte-compatible implementation. Mixed mode
+    /// classifies direct-ID events from the current grammar before looking at
+    /// ordinary token bytes.
+    pub fn validate_tokens_with_masked_forced_token(
+        &mut self,
+        tokens: &[TokenId],
+        masked_forced_token: Option<TokenId>,
+    ) -> usize {
+        if self.tok_env.tok_trie().uses_in_band_special_tokens() {
+            self.validate_tokens_legacy(tokens)
+        } else {
+            self.validate_tokens_out_of_band(tokens, masked_forced_token)
+        }
+    }
+
+    fn validate_tokens_legacy(&mut self, tokens: &[TokenId]) -> usize {
         self.assert_definitive();
         self.run_speculative("validate_tokens", |state| {
             state.scratch.log_override = true;
@@ -1197,11 +1315,22 @@ impl ParserState {
         None
     }
 
+    /// Dispatch at the protocol boundary. Legacy in-band control frames never
+    /// share their byte-alignment logic with mixed ordinary data.
+    pub fn apply_token(&mut self, tok_bytes: &[u8], tok_id: TokenId) -> Result<usize> {
+        if self.tok_env.tok_trie().uses_in_band_special_tokens() {
+            self.apply_token_legacy(tok_bytes, tok_id)
+        } else {
+            self.apply_token_out_of_band(tok_bytes, tok_id)
+        }
+    }
+
     // apply_tokens() "pushes" the bytes in 'tokens' into the lexer and parser.  It is a top-level
     // method in this file.  It is well below llguidance's top-level methods, but in the llguidance
     // LLInterpreter interface, it is called indirectly via the commit_token() method.
-    pub fn apply_token(&mut self, tok_bytes: &[u8], tok_id: TokenId) -> Result<usize> {
+    fn apply_token_legacy(&mut self, tok_bytes: &[u8], tok_id: TokenId) -> Result<usize> {
         self.assert_definitive();
+        self.last_token_event_bytes = tok_bytes.len();
 
         item_trace!("apply_token: {:?}", String::from_utf8_lossy(tok_bytes));
 
@@ -1288,6 +1417,7 @@ impl ParserState {
                             parse_numeric_token(&self.bytes[applied_idx + 1..])
                         {
                             if tid == tid2 {
+                                self.last_token_event_bytes = len + 1;
                                 let tokidx = self.token_idx.try_into().unwrap();
                                 for _ in 0..len + 1 {
                                     self.byte_to_token_idx.push(tokidx);
@@ -1410,6 +1540,14 @@ impl ParserState {
     }
 
     fn token_range_lexemes(&self) -> Vec<&LexemeSpec> {
+        if !self.tok_env.tok_trie().uses_in_band_special_tokens() {
+            return self
+                .curr_row()
+                .active_token_ranges
+                .iter()
+                .map(|&idx| self.lexer_spec().lexeme_spec(idx))
+                .collect();
+        }
         let state = self.lexer_state().lexer_state;
         let possible = self.lexer().possible_lexemes(state);
         self.lexer_spec().token_range_lexemes(possible)
@@ -1434,7 +1572,9 @@ impl ParserState {
                     break;
                 }
                 debug!("  forced: {:?} 0x{:x}", b as char, b);
-                if b == TokTrie::SPECIAL_TOKEN_MARKER {
+                if b == TokTrie::SPECIAL_TOKEN_MARKER
+                    && s.tok_env.tok_trie().uses_in_band_special_tokens()
+                {
                     assert!(!s.has_pending_lexeme_bytes());
                     let specs = s.token_range_lexemes();
                     let mut unique_token_id = None;
@@ -1550,7 +1690,12 @@ impl ParserState {
             }
             LexerResult::Error => false,
             LexerResult::Lexeme(pre_lexeme) => self.advance_parser(pre_lexeme),
-            LexerResult::SpecialToken(state) => self.special_pre_lexeme(state),
+            LexerResult::SpecialToken(state) => {
+                // Only the legacy native byte lexer may produce this variant.
+                // Mixed direct-ID events bypass the byte DFA entirely.
+                self.tok_env.tok_trie().uses_in_band_special_tokens()
+                    && self.special_pre_lexeme(state)
+            }
         }
     }
 
@@ -1693,6 +1838,27 @@ impl ParserState {
         let lex_state = self.lexer_state().lexer_state;
         if !self.lexer().dfa.allows_forcing(lex_state) {
             return None;
+        }
+        // A lazy accepting match must be resolved by normal mask/bias
+        // processing before forcing can inspect further byte transitions.
+        // This occurs for out-of-band structural-tag triggers; forcing is an
+        // optional fast path, so declining it is safer than violating the
+        // Lexer::next_byte invariant.
+        if lex_state.has_lowest_match() {
+            return None;
+        }
+        if !self.tok_env.tok_trie().uses_in_band_special_tokens() {
+            let current = self.lexer_state();
+            let at_lexeme_start = current.lexer_state == self.curr_row().lexer_start_state;
+            if at_lexeme_start {
+                if !self.token_range_lexemes().is_empty() {
+                    // Direct-ID events are alternatives even without a byte
+                    // regex. Precommitting a unique data byte would discard
+                    // those out-of-band branches before the mask can use them.
+                    // Once an ordinary prefix is consumed, suffix forcing resumes.
+                    return None;
+                }
+            }
         }
         if self.is_accepting() {
             debug!("  in accept state, not forcing");
@@ -1948,6 +2114,26 @@ impl ParserState {
         (var_name.to_string(), bytes)
     }
 
+    fn decode_capture_part(&self, lexeme: &Lexeme, bytes: &[u8]) -> Vec<u8> {
+        let direct_token = match lexeme.idx {
+            MatchingLexemesIdx::Single(idx)
+                if !self.lexer_spec().lexeme_spec(idx).token_ranges.is_empty()
+                    && bytes.starts_with(&[TokTrie::SPECIAL_TOKEN_MARKER, b'[']) =>
+            {
+                let digits = bytes[2..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .copied()
+                    .collect::<Vec<_>>();
+                std::str::from_utf8(&digits)
+                    .ok()
+                    .and_then(|digits| digits.parse::<TokenId>().ok())
+            }
+            _ => None,
+        };
+        self.tok_env.decode_capture_bytes(bytes, direct_token)
+    }
+
     fn process_one_capture(
         &mut self,
         lhs: CSymIdx,
@@ -1966,9 +2152,37 @@ impl ParserState {
             if is_lexeme { "lexeme" } else { "full" }
         );
 
+        if !self.tok_env.tok_trie().uses_in_band_special_tokens() {
+            if let Some(var_name) = sym_data.props.stop_capture_name.as_ref() {
+                let bytes = self.decode_capture_part(lexeme, lexeme.hidden_bytes());
+                self.captures.push((var_name.to_string(), bytes));
+                self.capture_ends.push(self.bytes.len());
+            }
+            if let Some(var_name) = sym_data.props.capture_name.as_ref() {
+                let mut bytes = Vec::new();
+                if capture_start < curr_idx {
+                    for ri in &self.row_infos[capture_start..curr_idx] {
+                        bytes.extend(self.decode_capture_part(
+                            &ri.lexeme,
+                            ri.lexeme.upper_visible_bytes(is_lexeme),
+                        ));
+                    }
+                }
+                if is_lexeme || capture_start < curr_idx {
+                    bytes.extend(
+                        self.decode_capture_part(lexeme, lexeme.upper_visible_bytes(is_lexeme)),
+                    );
+                }
+                self.captures.push((var_name.to_string(), bytes));
+                self.capture_ends.push(self.bytes.len());
+            }
+            return;
+        }
+
         if let Some(var_name) = sym_data.props.stop_capture_name.as_ref() {
             let bytes = lexeme.hidden_bytes();
             self.captures.push(self.mk_capture(var_name, bytes));
+            self.capture_ends.push(self.bytes.len());
         }
 
         if let Some(var_name) = sym_data.props.capture_name.as_ref() {
@@ -1984,6 +2198,7 @@ impl ParserState {
                 bytes.extend_from_slice(lexeme.upper_visible_bytes(is_lexeme));
             }
             self.captures.push(self.mk_capture(var_name, &bytes));
+            self.capture_ends.push(self.bytes.len());
         }
     }
 
@@ -2138,6 +2353,7 @@ impl ParserState {
                             // nullable capture
                             debug!("      capture: {} NULL", var_name);
                             self.captures.push((var_name.clone(), vec![]));
+                            self.capture_ends.push(self.bytes.len());
                         }
                     }
                 }
@@ -2786,6 +3002,12 @@ impl<'a> ParserRecognizer<'a> {
     pub fn lexer_state(&self) -> StateID {
         self.state.lexer_state().lexer_state
     }
+    pub fn mask_state_key(&self) -> (u32, u32) {
+        (
+            self.lexer_state().as_u32(),
+            self.state.lexer_state().row_idx,
+        )
+    }
     pub fn stats_mut(&mut self) -> &mut ParserStats {
         &mut self.state.stats
     }
@@ -2968,8 +3190,26 @@ impl Parser {
         self.with_shared(|state| state.compute_bias(computer, start))
     }
 
+    pub fn last_capture_end(&self) -> Option<usize> {
+        self.state.capture_ends.last().copied()
+    }
+    pub fn nested_grammar_active(&mut self) -> bool {
+        self.with_shared(|state| {
+            state
+                .rows
+                .last()
+                .is_some_and(|row| row.grammar_stack_ptr.as_usize() > 0)
+        })
+    }
+
     pub fn captures(&self) -> &[(String, Vec<u8>)] {
         &self.state.captures.capture_list
+    }
+
+    pub fn push_restored_capture(&mut self, name: String, bytes: Vec<u8>) {
+        let end = self.state.bytes.len();
+        self.state.capture_ends.push(end);
+        self.state.captures.push((name, bytes));
     }
 
     pub fn get_capture(&self, name: &str) -> Option<&[u8]> {
@@ -3066,6 +3306,10 @@ impl Parser {
         self.state.byte_to_token_idx.truncate(new_len);
     }
 
+    pub(crate) fn last_token_event_bytes(&self) -> usize {
+        self.state.last_token_event_bytes
+    }
+
     pub fn apply_token(&mut self, tok_bytes: &[u8], tok_id: TokenId) -> Result<usize> {
         let r = self.with_shared(|state| state.apply_token(tok_bytes, tok_id));
         self.state.token_idx += 1;
@@ -3088,8 +3332,16 @@ impl Parser {
 
     /// Returns how many tokens can be applied.
     pub fn validate_tokens(&mut self, tokens: &[TokenId]) -> usize {
+        self.validate_tokens_with_masked_forced_token(tokens, None)
+    }
+
+    pub(crate) fn validate_tokens_with_masked_forced_token(
+        &mut self,
+        tokens: &[TokenId],
+        masked_forced_token: Option<TokenId>,
+    ) -> usize {
         self.with_shared(|state| {
-            let r = state.validate_tokens(tokens);
+            let r = state.validate_tokens_with_masked_forced_token(tokens, masked_forced_token);
             debug!(
                 "validate_tokens: {} -> {}/{}",
                 state.tok_env.tok_trie().tokens_dbg(tokens),
@@ -3121,8 +3373,47 @@ impl Parser {
         self.with_shared(|state| state.is_accepting())
     }
 
+    pub(crate) fn consume_native_forced_special(&mut self, tok_id: TokenId) -> Option<usize> {
+        // The singleton mask selected this special representation of the
+        // ordinary literal already advanced by force_bytes(). An existing
+        // matching rollback frame stays on the direct-event path.
+        let event_bytes = self.state.native_forced_special_len(tok_id)?;
+        let start = self.state.byte_to_token_idx.len();
+        let token_idx = self.state.token_idx.try_into().unwrap();
+        self.state
+            .byte_to_token_idx
+            .resize(start + event_bytes, token_idx);
+        self.state.last_token_event_bytes = event_bytes;
+        Some(event_bytes)
+    }
+
     pub fn currently_forced_bytes(&self) -> &[u8] {
         &self.state.bytes[self.state.byte_to_token_idx.len()..]
+    }
+    pub fn mask_state_key(&self) -> (u32, u32) {
+        (
+            self.state.lexer_state().lexer_state.as_u32(),
+            self.state.lexer_state().row_idx,
+        )
+    }
+    pub fn next_forced_lexeme_identity(&self) -> Option<u32> {
+        let row = self.state.rows.get(self.state.num_rows().checked_sub(1)?)?;
+        let mut result = None;
+        for item_idx in row.item_indices() {
+            let item = self.state.scratch.items[item_idx];
+            let sym = self.state.grammar.sym_idx_dot(item.rhs_ptr());
+            if sym == CSymIdx::NULL {
+                continue;
+            }
+            let Some(lexeme) = self.state.grammar.sym_data(sym).lexeme else {
+                continue;
+            };
+            if result.is_some() && result != Some(lexeme.0) {
+                return None;
+            }
+            result = Some(lexeme.0);
+        }
+        result
     }
 
     pub fn has_pending_lexeme_bytes(&self) -> bool {

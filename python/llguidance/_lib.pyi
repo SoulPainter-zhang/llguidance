@@ -225,6 +225,26 @@ class LLInterpreter:
         """
 
 
+class LLScheme3Env:
+    def __new__(
+        cls, mixed_artifact: bytes, *, terminal_policy: str = "canonical"
+    ) -> "LLScheme3Env":
+        """
+        Load a reusable deployment-side Scheme-3 environment from mixed-artifact JSON.
+        No native tokenizer, original schema, or byte permutation is accepted.
+        terminal_policy="canonical" preserves the direct-oracle tokenizer/generation
+        EOS union. terminal_policy="stock-hf" uses only tokenizer EOS IDs, matching
+        llguidance.hf.from_tokenizer without an EOS override. Other values fail.
+        SHA-256 checks integrity and bindings, not provenance; use trusted distribution.
+        """
+
+    @property
+    def is_canonical(self) -> bool:
+        """Always false: deployed mixed tokenization is non-canonical."""
+
+    def create_matcher(self, prepared_grammar: bytes) -> "LLMatcher":
+        """Create an independent matcher without reparsing the mixed artifact."""
+
 class LLMatcher:
 
     def __new__(
@@ -256,6 +276,13 @@ class LLMatcher:
         Note:
             This drops the GIL for the duration of the grammar construction, which can be
             100-1000ms for extremely complex grammars.
+        """
+
+    @staticmethod
+    def from_scheme3(mixed_artifact: bytes, prepared_grammar: bytes) -> "LLMatcher":
+        """
+        One-shot deployed import. Use LLScheme3Env to reuse a parsed artifact across requests.
+        No trusted-native inputs are accepted; artifacts require trusted distribution.
         """
 
     @staticmethod
@@ -640,6 +667,8 @@ class LLParserLimits:
         max_grammar_size: Optional[int] = None,
         precompute_large_lexemes: Optional[bool] = None,
         verbose_errors: Optional[bool] = None,
+        max_direct_tail_states: Optional[int] = None,
+        max_direct_tail_depth: Optional[int] = None,
     ) -> None:
         """
         ParserLimits configuration for controlling parser and lexer resource usage.
@@ -710,6 +739,28 @@ class LLParserLimits:
     def verbose_errors(self) -> bool:
         """Include parser state and grammar in errors. Default: True"""
 
+    @property
+    def max_direct_tail_states(self) -> int:
+        """Paired states per direct nested-tail collection. Default: 4096"""
+
+    @property
+    def max_direct_tail_depth(self) -> int:
+        """Token depth per direct nested-tail collection. Default: 16"""
+
+
+def prepare_scheme3_grammar(
+    grammar: Union[str, Dict[str, Any]],
+    native_tokenizer_json: bytes,
+    mixed_artifact: bytes,
+    permutation: bytes,
+    *,
+    limits: Optional[LLParserLimits] = None,
+) -> bytes:
+    """
+    Trusted-side Scheme-3 compilation, returning prepared deployment JSON bytes.
+    The native source tokenizer must match the artifact's source digest.
+    All JSON inputs are limited to 64 MiB; permutation must be a 256-byte bijection.
+    """
 
 def regex_to_lark(regex: str, use_ascii: str = "d") -> str:
     r"""

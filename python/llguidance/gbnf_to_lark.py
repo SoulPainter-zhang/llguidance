@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 
-from dataclasses import dataclass
-from typing import Optional, List, Tuple, Iterator
-from abc import ABC, abstractmethod
 import re
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Iterator, List, Optional, Tuple
 
 
 @dataclass
@@ -209,25 +209,19 @@ class GrammarParser:
             elif c == "x":
                 hex_value = pos.peek(3)[1:3]
                 if len(hex_value) != 2 or not is_all_hex(hex_value):
-                    raise GbnfToLarkError(
-                        pos, f"Invalid \\x escape sequence: \\x{hex_value}"
-                    )
+                    raise GbnfToLarkError(pos, f"Invalid \\x escape sequence: \\x{hex_value}")
                 pos = pos.advance(3)
                 return f"\\x{hex_value}", pos
             elif c == "u":
                 hex_value = pos.peek(5)[1:5]
                 if len(hex_value) != 4 or not is_all_hex(hex_value):
-                    raise GbnfToLarkError(
-                        pos, f"Invalid \\u escape sequence: \\u{hex_value}"
-                    )
+                    raise GbnfToLarkError(pos, f"Invalid \\u escape sequence: \\u{hex_value}")
                 pos = pos.advance(5)
                 return f"\\u{hex_value}", pos
             elif c == "U":
                 hex_value = pos.peek(9)[1:9]
                 if len(hex_value) != 8 or not is_all_hex(hex_value):
-                    raise GbnfToLarkError(
-                        pos, f"Invalid \\U escape sequence: \\U{hex_value}"
-                    )
+                    raise GbnfToLarkError(pos, f"Invalid \\U escape sequence: \\U{hex_value}")
                 pos = pos.advance(9)
                 code_point = int(hex_value, 16)
                 if code_point > 0x10FFFF or 0xD800 <= code_point <= 0xDFFF:
@@ -338,9 +332,7 @@ class GrammarParser:
         self.curr_comment = ""
         return RuleNode(name, alternatives, cmt), pos
 
-    def _parse_alternatives(
-        self, pos: Position, is_nested: bool
-    ) -> Tuple[AlternativeNode, Position]:
+    def _parse_alternatives(self, pos: Position, is_nested: bool) -> Tuple[AlternativeNode, Position]:
         alternatives: list[ASTNode] = []
 
         while True:
@@ -356,16 +348,10 @@ class GrammarParser:
 
         return AlternativeNode(alternatives), pos
 
-    def _parse_sequence(
-        self, pos: Position, is_nested: bool
-    ) -> Tuple[SequenceNode, Position]:
+    def _parse_sequence(self, pos: Position, is_nested: bool) -> Tuple[SequenceNode, Position]:
         nodes: List[ASTNode] = []
 
-        while (
-            pos.current()
-            and pos.current() not in "|)"
-            and (is_nested or pos.current() not in "\r\n")
-        ):
+        while pos.current() and pos.current() not in "|)" and (is_nested or pos.current() not in "\r\n"):
             if pos.current() == '"':
                 node, pos = self._parse_literal(pos)
                 nodes.append(node)
@@ -467,18 +453,19 @@ def resolve(rules: dict[str, RuleNode]) -> None:
                 node.target = rules[node.name]
 
     if "root" not in rules:
-        raise Exception("No 'root' rule found")
+        if "start" in rules:
+            # GBNF producers sometimes use `start` for the entry rule. Treat
+            # it as the `root` alias before the normal root -> Lark start rename.
+            rename(rules["start"], "root")
+        else:
+            raise Exception("No 'root' rule found")
     rename(rules["root"], "start")
 
     num_fix = 1
     while num_fix > 0:
         num_fix = 0
         for r in rules.values():
-            if (
-                r.name != "start"
-                and not r.rule_is_terminal
-                and r.alternatives.is_terminal()
-            ):
+            if r.name != "start" and not r.rule_is_terminal and r.alternatives.is_terminal():
                 r.rule_is_terminal = True
                 num_fix += 1
 
@@ -520,7 +507,9 @@ def is_lark_syntax(text: str) -> bool:
     """
     Check if the text is already in Lark syntax.
     """
-    return re.search(r"(?m)^\s*(%llguidance\b|start\s*:)", text) is not None
+    # GBNF rules may be named `start` and use `::=`. Only a single Lark
+    # colon marks an already-Lark start rule; do not misclassify `start ::=`.
+    return re.search(r"(?m)^\s*(%llguidance\b|start\s*:(?![:=]))", text) is not None
 
 
 def any_to_lark(text: str) -> str:
@@ -533,8 +522,8 @@ def any_to_lark(text: str) -> str:
 
 
 def main() -> None:
-    import sys
     import os
+    import sys
 
     def process_file(fn: str) -> None:
         print(f"{fn}... ", end="", flush=True)

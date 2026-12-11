@@ -2,6 +2,7 @@
 members = [
     "python_ext",
     "parser",
+    "scheme3",
     "sample_parser",
     "json_stats",
     "json_schema_test_suite",
@@ -11,6 +12,7 @@ members = [
     "toktrie_hf_downloader",
     "toktrie_tiktoken",
 ]
+exclude = ["derivre"]
 # just exclude python_ext since it doesn't build without maturin
 default-members = [
     "parser",
@@ -38,12 +40,14 @@ inherits = "release"
 debug = 1
 opt-level = 3
 
-# [patch.crates-io]
-# derivre = { path = "../derivre" }
+[patch.crates-io]
+# Local atomic byte-DAG conjugation; no runtime alphabet translation.
+derivre = { path = "derivre" }
 
 [workspace.dependencies]
 toktrie = { path = "toktrie" }
 llguidance = { path = "parser" }
+llguidance_scheme3 = { path = "scheme3" }
 llg_test_utils = { path = "llg_test_utils" }
 toktrie_hf_tokenizers = { path = "toktrie_hf_tokenizers" }
 toktrie_hf_downloader = { path = "toktrie_hf_downloader" }

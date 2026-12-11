@@ -18,8 +18,9 @@ pub trait TokenizerEnv: Send {
     /// It may or may not interpret <|special_tokens|> as special.
     fn tokenize_bytes(&self, s: &[u8]) -> Vec<TokenId>;
 
-    /// Tokenize a given byte sequence.
-    /// It will interpret text starting with SPECIAL_TOKEN_MARKER as special tokens.
+    /// In native mode this interprets legacy SPECIAL_TOKEN_MARKER syntax.
+    /// Out-of-band mode has no marker bytes: every input byte is ordinary data
+    /// and special events must be supplied separately as token IDs.
     /// Returns tokens, and number of tokens are should never be re-tokenized
     /// (because they were specified using the special token marker).
     fn tokenize_bytes_marker(&self, s: &[u8]) -> (Vec<TokenId>, usize) {
@@ -27,6 +28,9 @@ pub trait TokenizerEnv: Send {
         let ff = TokTrie::SPECIAL_TOKEN_MARKER;
         let mut result = Vec::new();
         let trie = self.tok_trie();
+        if !trie.uses_in_band_special_tokens() {
+            return (self.tokenize_bytes(s), 0);
+        }
         let mut num_fixed_tokens = 0;
         while idx < s.len() {
             let normal_len = s[idx..]
@@ -98,6 +102,42 @@ pub trait TokenizerEnv: Send {
     /// Non-canonical tokenizers will typically just use TokTrie::greedy_tokenize().
     fn tokenize_is_canonical(&self) -> bool {
         true
+    }
+
+    /// Decode one parser capture fragment. Scheme-3 overrides this to restore
+    /// ordinary conjugated bytes and direct-ID events without guessing from
+    /// the final capture buffer.
+    /// Optional grammar-specific stock-native mask override. This does not
+    /// imply canonical tokenization or enable fast-forward tokens.
+    fn forced_suffix_tokens(
+        &self,
+        _last_token_id: TokenId,
+        _forced_bytes: &[u8],
+    ) -> Option<(Vec<TokenId>, usize, Vec<TokenId>, usize)> {
+        None
+    }
+    fn missing_forced_suffix_is_error(&self) -> bool {
+        false
+    }
+
+    fn direct_mask_tokens(
+        &self,
+        _direct_token: TokenId,
+        _forced_lexeme_idx: u32,
+    ) -> Option<Vec<TokenId>> {
+        None
+    }
+    fn missing_direct_mask_is_error(&self, _direct_token: TokenId) -> bool {
+        false
+    }
+
+    fn restore_native_rollback_captures(&self) -> bool {
+        false
+    }
+
+    fn decode_capture_bytes(&self, bytes: &[u8], direct_token: Option<TokenId>) -> Vec<u8> {
+        let _ = direct_token;
+        self.tok_trie().decode_raw_to_decode(bytes)
     }
 }
 
