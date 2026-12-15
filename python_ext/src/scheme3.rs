@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use llguidance::{toktrie::TokEnv, Matcher};
+use llguidance::{toktrie::TokEnv, Matcher, ParserFactory};
 use llguidance_scheme3::{
     BytePermutation, MixedArtifact, MixedTokenizerEnv, PreparedMixedGrammar, Scheme3TerminalPolicy,
     MAX_JSON_BYTES,
@@ -48,6 +48,16 @@ fn matcher_from_env(env: &MixedTokenizerEnv, prepared_grammar: &[u8]) -> Result<
     Ok((matcher, tok_env))
 }
 
+fn relaxed_matcher_from_env(
+    env: &MixedTokenizerEnv,
+    prepared_grammar: &[u8],
+) -> Result<(Matcher, TokEnv)> {
+    let prepared = PreparedMixedGrammar::import_deployment_json(prepared_grammar, env.binding())?;
+    let matcher = env.create_relaxed_matcher(prepared)?;
+    let tok_env: TokEnv = Arc::new(env.clone());
+    Ok((matcher, tok_env))
+}
+
 /// One-shot deployed import. Use LLScheme3Env to reuse the parsed artifact.
 pub(crate) fn import_deployed_matcher(
     mixed_artifact: &[u8],
@@ -64,6 +74,16 @@ pub(crate) fn import_deployed_matcher(
 #[pyclass(frozen, skip_from_py_object)]
 pub(crate) struct LLScheme3Env {
     env: MixedTokenizerEnv,
+}
+
+/// Immutable per-lgram deployed state. Every create_matcher call still creates
+/// a fresh TokenParser and Matcher; no rollback/speculative state is shared.
+#[pyclass(skip_from_py_object)]
+pub(crate) struct LLScheme3RuntimeTemplate {
+    env: MixedTokenizerEnv,
+    prepared: Arc<PreparedMixedGrammar>,
+    factory: Arc<ParserFactory>,
+    relaxed: bool,
 }
 
 #[pymethods]
@@ -119,6 +139,131 @@ impl LLScheme3Env {
         Ok(Self { env })
     }
 
+    /// Bind a directly loaded native TikToken tokenizer once on the trusted side.
+    #[staticmethod]
+    #[pyo3(signature = (mixed_artifact, native_spec_json, tiktoken_model, permutation, *, terminal_policy="canonical"))]
+    fn trusted_tiktoken(
+        py: Python<'_>,
+        mixed_artifact: &Bound<'_, PyBytes>,
+        native_spec_json: &Bound<'_, PyBytes>,
+        tiktoken_model: &Bound<'_, PyBytes>,
+        permutation: &Bound<'_, PyBytes>,
+        terminal_policy: &str,
+    ) -> PyResult<Self> {
+        let terminal_policy = match terminal_policy {
+            "canonical" => Scheme3TerminalPolicy::CanonicalUnion,
+            "stock-hf" => Scheme3TerminalPolicy::StockHf,
+            _ => return Err(PyValueError::new_err("unknown Scheme-3 terminal policy")),
+        };
+        let mixed_artifact = copy_bounded_json(mixed_artifact, "mixed artifact")?;
+        let native_spec_json = copy_bounded_json(native_spec_json, "TikToken native spec")?;
+        let tiktoken_model = copy_bounded_json(tiktoken_model, "TikToken model")?;
+        let permutation = parse_permutation(permutation.as_bytes()).map_err(val_error)?;
+        let env = py
+            .detach(move || {
+                let env = MixedArtifact::from_json_slice(&mixed_artifact)?
+                    .bind_native_tiktoken(&native_spec_json, &tiktoken_model, &permutation)?
+                    .with_terminal_policy(terminal_policy);
+                Ok::<_, anyhow::Error>(env)
+            })
+            .map_err(val_error)?;
+        Ok(Self { env })
+    }
+
+    /// Prepare a new constraint while retaining this trusted model binding.
+    #[pyo3(signature = (grammar, *, limits=None))]
+    fn prepare_grammar(
+        &self,
+        py: Python<'_>,
+        grammar: Bound<'_, PyAny>,
+        limits: Option<&LLParserLimits>,
+    ) -> PyResult<Py<PyBytes>> {
+        let (_, grammar) = extract_grammar(grammar).map_err(val_error)?;
+        let limits = LLParserLimits::from_option(limits);
+        let env = self.env.clone();
+        let raw = py
+            .detach(move || {
+                env.prepare_grammar(grammar, limits)?
+                    .export_deployment_json()
+            })
+            .map_err(val_error)?;
+        Ok(PyBytes::new(py, &raw).into())
+    }
+
+    /// Explicit restricted relaxed-mask preparation; no exact LE7/LE8 maps.
+    #[pyo3(signature = (grammar, *, limits=None))]
+    fn prepare_relaxed_grammar(
+        &self,
+        py: Python<'_>,
+        grammar: Bound<'_, PyAny>,
+        limits: Option<&LLParserLimits>,
+    ) -> PyResult<Py<PyBytes>> {
+        let (_, grammar) = extract_grammar(grammar).map_err(val_error)?;
+        let limits = LLParserLimits::from_option(limits);
+        let env = self.env.clone();
+        let raw = py
+            .detach(move || {
+                env.prepare_relaxed_grammar(grammar, limits)?
+                    .export_deployment_json()
+            })
+            .map_err(val_error)?;
+        Ok(PyBytes::new(py, &raw).into())
+    }
+
+    /// Import a prepared grammar and build its immutable factory once.
+    fn create_runtime_template(
+        &self,
+        py: Python<'_>,
+        prepared_grammar: &Bound<'_, PyBytes>,
+    ) -> PyResult<LLScheme3RuntimeTemplate> {
+        let prepared_grammar = copy_bounded_json(prepared_grammar, "prepared grammar")?;
+        let env = self.env.clone();
+        let build_env = env.clone();
+        let (prepared, factory) = py
+            .detach(move || {
+                let prepared = PreparedMixedGrammar::import_deployment_json(
+                    &prepared_grammar,
+                    build_env.binding(),
+                )?;
+                let factory = build_env.create_deployed_parser_factory(&prepared)?;
+                Ok::<_, anyhow::Error>((prepared, factory))
+            })
+            .map_err(val_error)?;
+        Ok(LLScheme3RuntimeTemplate {
+            env,
+            prepared: Arc::new(prepared),
+            factory: Arc::new(factory),
+            relaxed: false,
+        })
+    }
+
+    /// Import only a versioned relaxed grammar through the explicit prototype API.
+    fn create_relaxed_runtime_template(
+        &self,
+        py: Python<'_>,
+        prepared_grammar: &Bound<'_, PyBytes>,
+    ) -> PyResult<LLScheme3RuntimeTemplate> {
+        let prepared_grammar = copy_bounded_json(prepared_grammar, "prepared grammar")?;
+        let env = self.env.clone();
+        let build_env = env.clone();
+        let (prepared, factory) = py
+            .detach(move || {
+                let prepared = PreparedMixedGrammar::import_deployment_json(
+                    &prepared_grammar,
+                    build_env.binding(),
+                )?;
+                let factory = build_env.create_relaxed_parser_factory(&prepared)?;
+                Ok::<_, anyhow::Error>((prepared, factory))
+            })
+            .map_err(val_error)?;
+        Ok(LLScheme3RuntimeTemplate {
+            env,
+            prepared: Arc::new(prepared),
+            factory: Arc::new(factory),
+            relaxed: true,
+        })
+    }
+
     /// Create an independent matcher without reparsing the mixed artifact.
     fn create_matcher(
         &self,
@@ -133,10 +278,45 @@ impl LLScheme3Env {
         Ok(LLMatcher::from_parts(inner, tok_env))
     }
 
+    /// Explicit one-shot relaxed prototype import. Exact bytes are rejected.
+    fn create_relaxed_matcher(
+        &self,
+        py: Python<'_>,
+        prepared_grammar: &Bound<'_, PyBytes>,
+    ) -> PyResult<LLMatcher> {
+        let prepared_grammar = copy_bounded_json(prepared_grammar, "prepared grammar")?;
+        let env = self.env.clone();
+        let (inner, tok_env) = py
+            .detach(move || relaxed_matcher_from_env(&env, &prepared_grammar))
+            .map_err(val_error)?;
+        Ok(LLMatcher::from_parts(inner, tok_env))
+    }
+
     /// Deployed mixed tokenization is intentionally non-canonical.
     #[getter]
     fn is_canonical(&self) -> bool {
         self.env.is_canonical()
+    }
+}
+
+#[pymethods]
+impl LLScheme3RuntimeTemplate {
+    fn create_matcher(&self, py: Python<'_>) -> PyResult<LLMatcher> {
+        let env = self.env.clone();
+        let prepared = self.prepared.clone();
+        let factory = self.factory.clone();
+        let tok_env: TokEnv = Arc::new(env.clone());
+        let relaxed = self.relaxed;
+        let inner = py
+            .detach(move || {
+                if relaxed {
+                    env.create_relaxed_matcher_from_factory(&prepared, &factory)
+                } else {
+                    env.create_deployed_matcher_from_factory(&prepared, &factory)
+                }
+            })
+            .map_err(val_error)?;
+        Ok(LLMatcher::from_parts(inner, tok_env))
     }
 }
 
@@ -203,6 +383,7 @@ fn prepare_scheme3_grammar_tiktoken(
 
 pub(crate) fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LLScheme3Env>()?;
+    m.add_class::<LLScheme3RuntimeTemplate>()?;
     m.add_function(wrap_pyfunction!(prepare_scheme3_grammar, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_scheme3_grammar_tiktoken, m)?)?;
     Ok(())

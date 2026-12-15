@@ -112,10 +112,14 @@ class PythonBindingTests(unittest.TestCase):
         mixed = self.document.encode("utf-8").translate(table)
         return fixture["runtime"].encode_segment(mixed)
 
-    def assert_real_profile_behavior(self, profile):
+    def assert_real_profile_behavior(self, profile, use_template=False):
         fixture = self.fixtures[profile]
         tokens = self.token_history(profile)
-        matcher = fixture["env"].create_matcher(fixture["prepared"])
+        if use_template:
+            template = fixture["env"].create_runtime_template(fixture["prepared"])
+            matcher = template.create_matcher()
+        else:
+            matcher = fixture["env"].create_matcher(fixture["prepared"])
         one_shot = LLMatcher.from_scheme3(fixture["artifact"], fixture["prepared"])
         self.assertEqual(matcher.compute_bitmask(), one_shot.compute_bitmask())
         self.assertFalse(matcher.is_error(), matcher.get_error())
@@ -169,6 +173,193 @@ class PythonBindingTests(unittest.TestCase):
             with self.subTest(profile=profile):
                 self.assert_real_profile_behavior(profile)
 
+    def test_real_p4_p6_runtime_template_mask_reset_rollback_and_copy(self):
+        for profile in BASE_PROFILES:
+            with self.subTest(profile=profile):
+                self.assert_real_profile_behavior(profile, use_template=True)
+
+    def test_relaxed_prototype_format_apis_and_request_isolation(self):
+        fixture = self.fixtures["P4"]
+        trusted = LLScheme3Env.trusted_native(
+            fixture["artifact"], self.native_source, fixture["permutation"]
+        )
+        relaxed = trusted.prepare_relaxed_grammar(self.grammar)
+        document = json.loads(relaxed)
+        self.assertEqual(
+            document["format"], "llguidance-mixed-relaxed-prepared-grammar-v1"
+        )
+        self.assertEqual(
+            base64.b64decode(document["guidance"]["forced_state_map"], validate=True),
+            b"FSM3\x00\x00\x00\x00",
+        )
+        self.assertEqual(document["guidance"]["direct_state_map"], [])
+        self.assertEqual(document["guidance"]["collector_visited_states"], 0)
+        self.assertEqual(document["guidance"]["collector_clone_pairs"], 0)
+        with self.assertRaisesRegex(ValueError, "exact matcher API rejects relaxed"):
+            fixture["env"].create_runtime_template(relaxed)
+        with self.assertRaisesRegex(ValueError, "exact matcher API rejects relaxed"):
+            fixture["env"].create_matcher(relaxed)
+        with self.assertRaisesRegex(ValueError, "exact matcher API rejects relaxed"):
+            LLMatcher.from_scheme3(fixture["artifact"], relaxed)
+        with self.assertRaisesRegex(ValueError, "relaxed matcher API requires relaxed"):
+            fixture["env"].create_relaxed_runtime_template(fixture["prepared"])
+        with self.assertRaisesRegex(ValueError, "relaxed matcher API requires relaxed"):
+            fixture["env"].create_relaxed_matcher(fixture["prepared"])
+
+        template = fixture["env"].create_relaxed_runtime_template(relaxed)
+        matcher = template.create_matcher()
+        independent = template.create_matcher()
+        one_shot = fixture["env"].create_relaxed_matcher(relaxed)
+        initial = matcher.compute_bitmask()
+        self.assertEqual(independent.compute_bitmask(), initial)
+        self.assertEqual(one_shot.compute_bitmask(), initial)
+        tokens = self.token_history("P4")
+        for index, token in enumerate(tokens):
+            bitmask = matcher.compute_bitmask()
+            self.assertTrue(allowed(bitmask, token), f"relaxed token {index} masked")
+            self.assertTrue(matcher.consume_token(token))
+            self.assertFalse(matcher.is_error(), matcher.get_error())
+            self.assertEqual(independent.compute_bitmask(), initial)
+        self.assertTrue(matcher.is_accepting())
+        self.assertTrue(allowed(matcher.compute_bitmask(), 248044))
+        self.assertTrue(matcher.consume_token(248044))
+        self.assertTrue(matcher.is_stopped())
+        self.assertTrue(matcher.rollback(1))
+        self.assertTrue(matcher.reset())
+        self.assertEqual(matcher.compute_bitmask(), initial)
+        for token in tokens:
+            self.assertTrue(one_shot.consume_token(token))
+        self.assertTrue(one_shot.is_accepting())
+        self.assertTrue(one_shot.rollback(1))
+        self.assertFalse(one_shot.is_accepting())
+        self.assertTrue(allowed(one_shot.compute_bitmask(), tokens[-1]))
+        self.assertTrue(one_shot.consume_token(tokens[-1]))
+        self.assertTrue(one_shot.is_accepting())
+
+        added = json.loads(self.native_source)["added_tokens"]
+        special = next(entry["content"] for entry in added if entry.get("content"))
+        direct = LLMatcher.grammar_from_lark(f"start: {json.dumps(special)}")
+        with self.assertRaisesRegex(ValueError, "excludes direct/special tokens"):
+            trusted.prepare_relaxed_grammar(direct)
+
+    def test_runtime_template_matchers_do_not_share_parser_state(self):
+        fixture = self.fixtures["P4"]
+        template = fixture["env"].create_runtime_template(fixture["prepared"])
+        first = template.create_matcher()
+        second = template.create_matcher()
+        initial = first.compute_bitmask()
+        self.assertEqual(second.compute_bitmask(), initial)
+        tokens = self.token_history("P4")
+        self.assertTrue(first.consume_token(tokens[0]))
+        self.assertNotEqual(first.compute_bitmask(), initial)
+        self.assertEqual(second.compute_bitmask(), initial)
+        third = template.create_matcher()
+        self.assertEqual(third.compute_bitmask(), initial)
+
+    def test_trusted_native_binding_is_reusable_and_byte_identical(self):
+        fixture = self.fixtures["P4"]
+        env = LLScheme3Env.trusted_native(
+            fixture["artifact"], self.native_source, fixture["permutation"]
+        )
+        first = env.prepare_grammar(self.grammar)
+        second = env.prepare_grammar(self.grammar)
+        self.assertEqual(first, fixture["prepared"])
+        self.assertEqual(second, fixture["prepared"])
+        template = env.create_runtime_template(first)
+        matcher = template.create_matcher()
+        self.assertFalse(matcher.is_error(), matcher.get_error())
+        self.assertTrue(matcher.consume_tokens(self.token_history("P4")))
+        self.assertTrue(matcher.is_accepting())
+
+    def test_p5_model_slicer_reuse_across_constraints_and_semantics(self):
+        fixture = self.fixtures["P4"]
+        other = LLMatcher.grammar_from_json_schema(
+            {
+                "type": "object",
+                "properties": {"value": {"type": "integer"}},
+                "required": ["value"],
+                "additionalProperties": False,
+            }
+        )
+        trusted = LLScheme3Env.trusted_native(
+            fixture["artifact"], self.native_source, fixture["permutation"]
+        )
+        exact_a = trusted.prepare_grammar(self.grammar)
+        exact_b = trusted.prepare_grammar(other)
+        relaxed_a = trusted.prepare_relaxed_grammar(self.grammar)
+        relaxed_b = trusted.prepare_relaxed_grammar(other)
+        self.assertNotEqual(exact_a, exact_b)
+        self.assertNotEqual(relaxed_a, relaxed_b)
+        self.assertEqual(exact_a, fixture["prepared"])
+        self.assertEqual(
+            exact_b,
+            prepare_scheme3_grammar(
+                other, self.native_source, fixture["artifact"], fixture["permutation"]
+            ),
+        )
+        documents = [json.loads(raw) for raw in (exact_a, exact_b, relaxed_a, relaxed_b)]
+        wires = [document["grammar"]["slicer"] for document in documents]
+        for wire in wires[1:]:
+            self.assertEqual(wire, wires[0])
+        # Relaxed uses the same immutable model slicer but a distinct semantics
+        # cache key and deliberately empty exact forced/direct tables.
+        self.assertEqual(documents[2]["grammar"], documents[0]["grammar"])
+        self.assertEqual(documents[3]["grammar"], documents[1]["grammar"])
+        for document in documents[2:]:
+            self.assertEqual(
+                base64.b64decode(
+                    document["guidance"]["forced_state_map"], validate=True
+                ),
+                b"FSM3\x00\x00\x00\x00",
+            )
+            self.assertEqual(document["guidance"]["direct_state_map"], [])
+
+        histories = [
+            self.token_history("P4"),
+            fixture["runtime"].encode_segment(
+                b'{"value":7}'.translate(fixture["permutation"])
+            ),
+        ]
+        env = LLScheme3Env(fixture["artifact"])
+        exact = [
+            env.create_runtime_template(raw).create_matcher()
+            for raw in (exact_a, exact_b)
+        ]
+        exact_reference = [
+            LLMatcher.from_scheme3(fixture["artifact"], raw)
+            for raw in (exact_a, exact_b)
+        ]
+        relaxed = [
+            env.create_relaxed_runtime_template(raw).create_matcher()
+            for raw in (relaxed_a, relaxed_b)
+        ]
+        # Independent deployed environments prevent the reference matchers from
+        # sharing the cache under test. Existing exact templates must also remain
+        # valid after the bounded cache switches to relaxed semantics.
+        relaxed_reference = [
+            LLScheme3Env(fixture["artifact"]).create_relaxed_matcher(raw)
+            for raw in (relaxed_a, relaxed_b)
+        ]
+        for index in range(max(map(len, histories))):
+            for lane, history in enumerate(histories):
+                if index >= len(history):
+                    continue
+                token = history[index]
+                for matchers, references in (
+                    (exact, exact_reference),
+                    (relaxed, relaxed_reference),
+                ):
+                    actual = matchers[lane].compute_bitmask()
+                    expected = references[lane].compute_bitmask()
+                    self.assertEqual(actual, expected, (lane, index))
+                    self.assertTrue(allowed(actual, token), (lane, index, token))
+                    self.assertTrue(matchers[lane].consume_token(token))
+                    self.assertTrue(references[lane].consume_token(token))
+        for matchers in (exact, exact_reference, relaxed, relaxed_reference):
+            for matcher in matchers:
+                self.assertFalse(matcher.is_error(), matcher.get_error())
+                self.assertTrue(matcher.is_accepting())
+
     def test_reusable_deployed_env_is_canonical_free_and_independent(self):
         fixture = self.fixtures["P4"]
         env = fixture["env"]
@@ -191,6 +382,10 @@ class PythonBindingTests(unittest.TestCase):
             LLScheme3Env(oversized)
         with self.assertRaisesRegex(ValueError, "64 MiB"):
             LLMatcher.from_scheme3(fixture["artifact"], oversized)
+        with self.assertRaisesRegex(ValueError, "64 MiB"):
+            fixture["env"].create_runtime_template(oversized)
+        with self.assertRaisesRegex(ValueError, "64 MiB"):
+            fixture["env"].create_relaxed_runtime_template(oversized)
         with self.assertRaisesRegex(ValueError, "64 MiB"):
             prepare_scheme3_grammar(
                 self.grammar,
@@ -258,6 +453,10 @@ class PythonBindingTests(unittest.TestCase):
             LLMatcher.from_scheme3(
                 self.fixtures["P6"]["artifact"],
                 self.fixtures["P4"]["prepared"],
+            )
+        with self.assertRaises(ValueError):
+            self.fixtures["P6"]["env"].create_runtime_template(
+                self.fixtures["P4"]["prepared"]
             )
 
     def test_envelope_tampering_and_noncanonical_json_fail_closed(self):

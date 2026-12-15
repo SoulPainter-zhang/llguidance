@@ -13,12 +13,17 @@ use llguidance::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    artifact::{ArtifactBinding, GuidanceNativeSemantics, MixedTokenizerEnv, PreparedMixedGrammar},
+    artifact::{
+        ArtifactBinding, GuidanceNativeSemantics, MixedTokenizerEnv, PreparedGrammarSemantics,
+        PreparedMixedGrammar,
+    },
     json::parse_json_slice,
     sha256::sha256_hex,
 };
 
 pub const MIXED_PREPARED_GRAMMAR_FORMAT: &str = "llguidance-mixed-prepared-grammar-v1";
+pub const MIXED_RELAXED_PREPARED_GRAMMAR_FORMAT: &str =
+    "llguidance-mixed-relaxed-prepared-grammar-v1";
 
 /// Versioned, service-safe envelope around the parser's internal grammar wire.
 ///
@@ -45,13 +50,14 @@ struct DeploymentPayload<'a> {
 }
 
 fn payload_digest(
+    format: &str,
     compiler_abi: &str,
     binding: &ArtifactBinding,
     grammar: &PreparedGrammarWire,
     guidance: &GuidanceNativeSemantics,
 ) -> Result<String> {
     let payload = serde_json::to_vec(&DeploymentPayload {
-        format: MIXED_PREPARED_GRAMMAR_FORMAT,
+        format,
         compiler_abi,
         binding,
         grammar,
@@ -84,10 +90,19 @@ impl PreparedMixedGrammar {
         let grammar = export_prepared_grammar(&self.grammar, &self.limits)
             .context("exporting prepared internal grammar")?;
         let compiler_abi = crate::compiler_abi();
-        let payload_sha256 =
-            payload_digest(&compiler_abi, &self.binding, &grammar, &self.guidance)?;
+        let format = match self.semantics {
+            PreparedGrammarSemantics::Exact => MIXED_PREPARED_GRAMMAR_FORMAT,
+            PreparedGrammarSemantics::RelaxedMixedTokenV1 => MIXED_RELAXED_PREPARED_GRAMMAR_FORMAT,
+        };
+        let payload_sha256 = payload_digest(
+            format,
+            &compiler_abi,
+            &self.binding,
+            &grammar,
+            &self.guidance,
+        )?;
         Ok(DeploymentGrammarArtifact {
-            format: MIXED_PREPARED_GRAMMAR_FORMAT.to_string(),
+            format: format.to_string(),
             compiler_abi,
             binding: self.binding.clone(),
             grammar,
@@ -107,10 +122,11 @@ impl PreparedMixedGrammar {
         artifact: DeploymentGrammarArtifact,
         expected_binding: &ArtifactBinding,
     ) -> Result<Self> {
-        ensure!(
-            artifact.format == MIXED_PREPARED_GRAMMAR_FORMAT,
-            "unsupported prepared grammar format"
-        );
+        let semantics = match artifact.format.as_str() {
+            MIXED_PREPARED_GRAMMAR_FORMAT => PreparedGrammarSemantics::Exact,
+            MIXED_RELAXED_PREPARED_GRAMMAR_FORMAT => PreparedGrammarSemantics::RelaxedMixedTokenV1,
+            _ => anyhow::bail!("unsupported prepared grammar format"),
+        };
         ensure!(
             artifact.compiler_abi == crate::compiler_abi(),
             "prepared grammar compiler ABI mismatch"
@@ -121,6 +137,7 @@ impl PreparedMixedGrammar {
         );
         validate_digest_encoding(&artifact.payload_sha256)?;
         let actual = payload_digest(
+            &artifact.format,
             &artifact.compiler_abi,
             &artifact.binding,
             &artifact.grammar,
@@ -133,6 +150,7 @@ impl PreparedMixedGrammar {
         let (grammar, limits) = import_prepared_grammar(artifact.grammar)
             .context("importing prepared internal grammar")?;
         Ok(Self {
+            semantics,
             binding: artifact.binding,
             grammar,
             limits,

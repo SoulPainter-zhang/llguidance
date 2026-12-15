@@ -2,15 +2,15 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use llguidance::{
     api::{GrammarInit, ParserLimits, TopLevelGrammar},
-    earley::SlicedBiasComputer,
-    scheme3::{prepare_byte_conjugated_grammar_with_slicer, BytePermutation},
+    earley::{SlicedBiasComputer, SlicedBiasComputerWire},
+    scheme3::{prepare_byte_conjugated_grammar_with_shared_slicer, BytePermutation},
     toktrie::{
         InferenceCapabilities, TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv, INVALID_TOKEN,
     },
@@ -103,6 +103,22 @@ struct CanonicalNative {
     guidance_trie: Arc<TokTrie>,
     guidance_env: TokEnv,
     guidance_special_ids: Vec<TokenId>,
+    /// Canonical-free deployed model state shared by all constraints prepared
+    /// through this trusted binding. Forced/direct maps remain grammar-local.
+    probe: Arc<MixedTokenizerEnv>,
+    /// Original-domain general slicer depends only on this trusted binding.
+    /// Construction is lazy and failed construction is never cached.
+    general_slicer: OnceLock<Arc<SlicedBiasComputer>>,
+}
+
+#[derive(Clone)]
+struct CachedRuntimeSlicer {
+    semantics: PreparedGrammarSemantics,
+    terminal_policy: Scheme3TerminalPolicy,
+    special_ids: Vec<TokenId>,
+    wire: SlicedBiasComputerWire,
+    trie: Arc<TokTrie>,
+    slicer: SlicedBiasComputer,
 }
 
 #[derive(Clone)]
@@ -114,10 +130,25 @@ pub struct MixedTokenizerEnv {
     forced_suffix: Option<llguidance::scheme3::ForcedSuffixMap>,
     suffix_fail_closed: bool,
     direct_mask: Option<BTreeMap<(TokenId, u32), Vec<TokenId>>>,
+    /// Trusted-collector-only lookup evidence used to prove fixed-point
+    /// convergence. It is always None in deployed matcher environments.
+    forced_lookup_misses: Option<Arc<Mutex<BTreeSet<(TokenId, Vec<u8>)>>>>,
+    /// One bounded model-level slicer entry. A changed wire/special policy
+    /// replaces the cached value; existing factories retain their own Arcs.
+    /// Parser/forced/direct state is never stored here. Exact and relaxed
+    /// entries are deliberately distinguished even when their wires match.
+    runtime_slicer_cache: Arc<Mutex<Option<CachedRuntimeSlicer>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreparedGrammarSemantics {
+    Exact,
+    RelaxedMixedTokenV1,
 }
 
 #[derive(Clone)]
 pub struct PreparedMixedGrammar {
+    pub(crate) semantics: PreparedGrammarSemantics,
     pub(crate) binding: ArtifactBinding,
     pub(crate) grammar: GrammarInit,
     pub(crate) limits: ParserLimits,
@@ -1161,6 +1192,8 @@ impl MixedArtifact {
             forced_suffix: None,
             suffix_fail_closed: false,
             direct_mask: None,
+            forced_lookup_misses: None,
+            runtime_slicer_cache: Arc::new(Mutex::new(None)),
         })
     }
 }
@@ -1215,6 +1248,10 @@ impl MixedTokenizerEnv {
         self.artifact
             .verify_native_trie(native.tok_trie(), permutation)
             .context("binding native tokenizer to mixed artifact")?;
+        let probe = self
+            .artifact
+            .clone()
+            .into_env_with_policy(Scheme3TerminalPolicy::StockHf)?;
         let mut result = self.clone();
         result.canonical = Some(Arc::new(CanonicalNative {
             env: native,
@@ -1222,8 +1259,28 @@ impl MixedTokenizerEnv {
             guidance_trie,
             guidance_env,
             guidance_special_ids,
+            probe: Arc::new(probe),
+            general_slicer: OnceLock::new(),
         }));
         Ok(result)
+    }
+
+    fn trusted_general_slicer(canonical: &CanonicalNative) -> Result<Arc<SlicedBiasComputer>> {
+        if let Some(slicer) = canonical.general_slicer.get() {
+            return Ok(slicer.clone());
+        }
+        let candidate = Arc::new(SlicedBiasComputer::new_with_trie(
+            canonical.guidance_trie.clone(),
+            &SlicedBiasComputer::general_slices(),
+        )?);
+        // A concurrent caller may publish first. Either value has identical
+        // immutable model state; failed construction is not negative-cached.
+        let _ = canonical.general_slicer.set(candidate);
+        Ok(canonical
+            .general_slicer
+            .get()
+            .expect("general slicer published")
+            .clone())
     }
 
     pub fn canonical_native_env(&self) -> Result<TokEnv> {
@@ -1244,14 +1301,16 @@ impl MixedTokenizerEnv {
             .canonical
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("bind native canonicalizer before preparing grammar"))?;
-        let grammar = prepare_byte_conjugated_grammar_with_slicer(
+        let general_slicer = Self::trusted_general_slicer(canonical)?;
+        let grammar = prepare_byte_conjugated_grammar_with_shared_slicer(
             input.clone(),
             Some(canonical.env.clone()),
             limits.clone(),
             &canonical.permutation,
-            Some(canonical.guidance_trie.clone()),
+            Some(general_slicer),
         )?;
         let mut probe = PreparedMixedGrammar {
+            semantics: PreparedGrammarSemantics::Exact,
             binding: self.binding().clone(),
             limits: limits.clone(),
             guidance: GuidanceNativeSemantics {
@@ -1265,11 +1324,10 @@ impl MixedTokenizerEnv {
         };
         let mut forced = llguidance::scheme3::ForcedSuffixMap::new();
         loop {
-            let deployed = self
-                .artifact
-                .clone()
-                .into_env_with_policy(Scheme3TerminalPolicy::StockHf)?;
-            let factory = deployed.parser_factory(&probe, InferenceCapabilities::default())?;
+            let lookup_misses = Arc::new(Mutex::new(BTreeSet::new()));
+            let mut collector_env = canonical.probe.as_ref().clone();
+            collector_env.forced_lookup_misses = Some(lookup_misses.clone());
+            let factory = collector_env.parser_factory(&probe, InferenceCapabilities::default())?;
             let (discovered, stats) = llguidance::scheme3::compile_forced_token_map_with_stats(
                 &input,
                 canonical.guidance_env.clone(),
@@ -1279,10 +1337,13 @@ impl MixedTokenizerEnv {
             probe.guidance.collector_visited_states += stats.visited_states;
             probe.guidance.collector_clone_pairs += stats.clone_pairs;
             let mut added = 0;
+            let mut added_keys = Vec::new();
             for (key, value) in discovered {
-                if let Some(previous) = forced.insert(key, value.clone()) {
-                    anyhow::ensure!(previous == value, "conflicting forced suffix tokenization");
+                if let Some(previous) = forced.get(&key) {
+                    anyhow::ensure!(previous == &value, "conflicting forced suffix tokenization");
                 } else {
+                    added_keys.push(key.clone());
+                    forced.insert(key, value);
                     added += 1;
                 }
             }
@@ -1305,11 +1366,22 @@ impl MixedTokenizerEnv {
             if added == 0 {
                 break;
             }
+            let misses = lookup_misses
+                .lock()
+                .expect("forced lookup evidence lock poisoned");
+            let replay_required = added_keys.iter().any(|key| misses.contains(key));
+            drop(misses);
+            if !replay_required {
+                // No new entry was observable by any parser lookup. A replay
+                // would therefore be identical, including collector counters.
+                // Account for that deterministic no-op round without paying
+                // for another full native/mixed traversal.
+                probe.guidance.collector_visited_states += stats.visited_states;
+                probe.guidance.collector_clone_pairs += stats.clone_pairs;
+                break;
+            }
         }
-        let deployed = self
-            .artifact
-            .clone()
-            .into_env_with_policy(Scheme3TerminalPolicy::StockHf)?;
+        let deployed = canonical.probe.as_ref();
         let factory = deployed.parser_factory(&probe, InferenceCapabilities::default())?;
         let (direct, _) = llguidance::scheme3::compile_direct_mask_map(
             &input,
@@ -1382,6 +1454,52 @@ impl MixedTokenizerEnv {
         Ok(probe)
     }
 
+    /// Restricted relaxed-mask prototype. This never uses the exact LE7/LE8
+    /// native-token overrides. The versioned relaxed envelope and explicit
+    /// relaxed matcher APIs prevent accidental exact/relaxed interchange.
+    pub fn prepare_relaxed_grammar(
+        &self,
+        input: TopLevelGrammar,
+        limits: ParserLimits,
+    ) -> Result<PreparedMixedGrammar> {
+        let canonical = self
+            .canonical
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("bind native canonicalizer before preparing grammar"))?;
+        let general_slicer = Self::trusted_general_slicer(canonical)?;
+        let grammar = prepare_byte_conjugated_grammar_with_shared_slicer(
+            input,
+            Some(canonical.env.clone()),
+            limits.clone(),
+            &canonical.permutation,
+            Some(general_slicer),
+        )?;
+        let GrammarInit::Prepared(internal) = &grammar else {
+            anyhow::bail!("relaxed prototype requires a prepared internal grammar")
+        };
+        anyhow::ensure!(
+            !llguidance::scheme3::prepared_grammar_has_gen(internal),
+            "relaxed prototype excludes lazy/gen grammars"
+        );
+        anyhow::ensure!(
+            !llguidance::scheme3::prepared_grammar_has_direct_tokens(internal),
+            "relaxed prototype excludes direct/special tokens"
+        );
+        Ok(PreparedMixedGrammar {
+            semantics: PreparedGrammarSemantics::RelaxedMixedTokenV1,
+            binding: self.binding().clone(),
+            limits,
+            guidance: GuidanceNativeSemantics {
+                special_ids: canonical.guidance_special_ids.clone(),
+                forced_state_map: Vec::new(),
+                direct_state_map: Vec::new(),
+                collector_visited_states: 0,
+                collector_clone_pairs: 0,
+            },
+            grammar,
+        })
+    }
+
     fn parser_factory(
         &self,
         prepared: &PreparedMixedGrammar,
@@ -1404,16 +1522,44 @@ impl MixedTokenizerEnv {
             anyhow::anyhow!("legacy prepared grammar has no native slicer; recompile required")
         })?;
         let mut runtime = self.clone();
-        runtime.trie = Arc::new(
-            self.trie
-                .as_ref()
-                .clone()
-                .with_out_of_band_special_tokens(&prepared.guidance.special_ids),
-        );
+        let (runtime_trie, slicer) = {
+            let mut cache = self
+                .runtime_slicer_cache
+                .lock()
+                .expect("runtime slicer cache lock poisoned");
+            let hit = cache.as_ref().and_then(|entry| {
+                (entry.semantics == prepared.semantics
+                    && entry.terminal_policy == self.terminal_policy
+                    && entry.special_ids == prepared.guidance.special_ids
+                    && &entry.wire == slicer_wire)
+                    .then(|| (entry.trie.clone(), entry.slicer.clone()))
+            });
+            match hit {
+                Some(hit) => hit,
+                None => {
+                    let runtime_trie = Arc::new(
+                        self.trie
+                            .as_ref()
+                            .clone()
+                            .with_out_of_band_special_tokens(&prepared.guidance.special_ids),
+                    );
+                    let slicer = SlicedBiasComputer::from_wire(runtime_trie.clone(), slicer_wire)?;
+                    *cache = Some(CachedRuntimeSlicer {
+                        semantics: prepared.semantics,
+                        terminal_policy: self.terminal_policy,
+                        special_ids: prepared.guidance.special_ids.clone(),
+                        wire: slicer_wire.clone(),
+                        trie: runtime_trie.clone(),
+                        slicer: slicer.clone(),
+                    });
+                    (runtime_trie, slicer)
+                }
+            }
+        };
+        runtime.trie = runtime_trie;
         runtime.forced_suffix = Some(forced_suffix);
         runtime.suffix_fail_closed = suffix_fail_closed;
         runtime.direct_mask = Some(direct_mask);
-        let slicer = SlicedBiasComputer::from_wire(runtime.trie.clone(), slicer_wire)?;
         let env: TokEnv = Arc::new(runtime);
         let mut factory = ParserFactory::new_with_slicer(&env, capabilities, slicer);
         *factory.limits_mut() = prepared.limits.clone();
@@ -1421,7 +1567,97 @@ impl MixedTokenizerEnv {
         Ok(factory)
     }
 
+    /// Build the immutable deployed parser/factory state once per grammar.
+    /// The returned factory shares tokenizer and slicer state but no parser state.
+    pub fn create_deployed_parser_factory(
+        &self,
+        prepared: &PreparedMixedGrammar,
+    ) -> Result<ParserFactory> {
+        ensure!(
+            prepared.semantics == PreparedGrammarSemantics::Exact,
+            "exact matcher API rejects relaxed prepared grammar"
+        );
+        ensure!(
+            self.binding() == &prepared.binding,
+            "prepared grammar/tokenizer binding mismatch"
+        );
+        self.parser_factory_mode(prepared, InferenceCapabilities::default(), true)
+    }
+
+    /// Build a relaxed factory only through this explicit prototype API.
+    pub fn create_relaxed_parser_factory(
+        &self,
+        prepared: &PreparedMixedGrammar,
+    ) -> Result<ParserFactory> {
+        ensure!(
+            prepared.semantics == PreparedGrammarSemantics::RelaxedMixedTokenV1,
+            "relaxed matcher API requires relaxed prepared grammar"
+        );
+        ensure!(
+            self.binding() == &prepared.binding,
+            "prepared grammar/tokenizer binding mismatch"
+        );
+        self.parser_factory_mode(prepared, InferenceCapabilities::default(), false)
+    }
+
+    /// Create request-local parser state from an already validated template.
+    pub fn create_deployed_matcher_from_factory(
+        &self,
+        prepared: &PreparedMixedGrammar,
+        factory: &ParserFactory,
+    ) -> Result<Matcher> {
+        ensure!(
+            prepared.semantics == PreparedGrammarSemantics::Exact,
+            "exact matcher API rejects relaxed prepared grammar"
+        );
+        ensure!(
+            self.binding() == &prepared.binding,
+            "prepared grammar/tokenizer binding mismatch"
+        );
+        Ok(Matcher::new(
+            factory.create_parser_from_init_default(prepared.grammar.clone()),
+        ))
+    }
+
+    pub fn create_relaxed_matcher_from_factory(
+        &self,
+        prepared: &PreparedMixedGrammar,
+        factory: &ParserFactory,
+    ) -> Result<Matcher> {
+        ensure!(
+            prepared.semantics == PreparedGrammarSemantics::RelaxedMixedTokenV1,
+            "relaxed matcher API requires relaxed prepared grammar"
+        );
+        ensure!(
+            self.binding() == &prepared.binding,
+            "prepared grammar/tokenizer binding mismatch"
+        );
+        Ok(Matcher::new(
+            factory.create_parser_from_init_default(prepared.grammar.clone()),
+        ))
+    }
+
+    pub fn create_relaxed_matcher(&self, prepared: PreparedMixedGrammar) -> Result<Matcher> {
+        ensure!(
+            prepared.semantics == PreparedGrammarSemantics::RelaxedMixedTokenV1,
+            "relaxed matcher API requires relaxed prepared grammar"
+        );
+        ensure!(
+            self.binding() == &prepared.binding,
+            "prepared grammar/tokenizer binding mismatch"
+        );
+        let factory =
+            self.parser_factory_mode(&prepared, InferenceCapabilities::default(), false)?;
+        Ok(Matcher::new(
+            factory.create_parser_from_init_default(prepared.grammar),
+        ))
+    }
+
     pub fn create_matcher(&self, prepared: PreparedMixedGrammar) -> Result<Matcher> {
+        ensure!(
+            prepared.semantics == PreparedGrammarSemantics::Exact,
+            "exact matcher API rejects relaxed prepared grammar"
+        );
         ensure!(
             self.binding() == &prepared.binding,
             "prepared grammar/tokenizer binding mismatch"
@@ -1438,6 +1674,10 @@ impl MixedTokenizerEnv {
         prepared: PreparedMixedGrammar,
         capabilities: InferenceCapabilities,
     ) -> Result<Constraint> {
+        ensure!(
+            prepared.semantics == PreparedGrammarSemantics::Exact,
+            "exact constraint API rejects relaxed prepared grammar"
+        );
         ensure!(
             self.binding() == &prepared.binding,
             "prepared grammar/tokenizer binding mismatch"
@@ -1488,6 +1728,12 @@ impl TokenizerEnv for MixedTokenizerEnv {
         let map = self.forced_suffix.as_ref()?;
         if let Some(exact) = map.get(&(last_token_id, forced_bytes.to_vec())) {
             return Some(exact.clone());
+        }
+        if let Some(misses) = &self.forced_lookup_misses {
+            misses
+                .lock()
+                .expect("forced lookup evidence lock poisoned")
+                .insert((last_token_id, forced_bytes.to_vec()));
         }
         if !self.suffix_fail_closed {
             return None;

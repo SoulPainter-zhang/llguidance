@@ -252,6 +252,7 @@ impl TokenizerSlice {
     }
 }
 
+#[derive(Clone)]
 pub struct SlicedBiasComputer {
     top_slice: Arc<TokenizerSlice>,
     slice_regexes: Vec<String>,

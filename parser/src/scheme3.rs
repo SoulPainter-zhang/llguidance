@@ -198,6 +198,20 @@ pub fn conjugated_byte_regex_grammar(
     ))
 }
 
+/// Read-only prepared grammar capability query for restricted deployment modes.
+pub fn prepared_grammar_has_gen(prepared: &PreparedInternalGrammar) -> bool {
+    prepared.grammar.has_gen_grammar()
+}
+
+/// Whether trusted metadata contains direct/native special token ranges.
+pub fn prepared_grammar_has_direct_tokens(prepared: &PreparedInternalGrammar) -> bool {
+    prepared
+        .lexer
+        .lexemes
+        .iter()
+        .any(|lexeme| !lexeme.token_ranges.is_empty())
+}
+
 /// Trusted-side entry point: compile native schema/Lark first, then conjugate
 /// every lowered lexer expression root in one derivre arena. Residual semantic
 /// nodes that are not yet supported fail closed.
@@ -220,6 +234,22 @@ pub fn prepare_byte_conjugated_grammar_with_slicer(
     limits: ParserLimits,
     permutation: &BytePermutation,
     slicer_trie: Option<Arc<TokTrie>>,
+) -> Result<GrammarInit> {
+    let slicer = slicer_trie
+        .map(|trie| SlicedBiasComputer::new_with_trie(trie, &SlicedBiasComputer::general_slices()))
+        .transpose()?
+        .map(Arc::new);
+    prepare_byte_conjugated_grammar_with_shared_slicer(input, tok_env, limits, permutation, slicer)
+}
+
+/// Prepare with a model-owned general slicer. The slicer contains only
+/// immutable token/trie state; grammar and parser state remain request-local.
+pub fn prepare_byte_conjugated_grammar_with_shared_slicer(
+    input: TopLevelGrammar,
+    tok_env: Option<TokEnv>,
+    limits: ParserLimits,
+    permutation: &BytePermutation,
+    slicer: Option<Arc<SlicedBiasComputer>>,
 ) -> Result<GrammarInit> {
     let max_tokens = input.max_tokens;
     let (grammar, mut lexer) =
@@ -245,9 +275,6 @@ pub fn prepare_byte_conjugated_grammar_with_slicer(
             }
         }
     }
-    let slicer = slicer_trie
-        .map(|trie| SlicedBiasComputer::new_with_trie(trie, &SlicedBiasComputer::general_slices()))
-        .transpose()?;
     if let Some(slicer) = &slicer {
         lexer.add_extra_lexemes(&slicer.extra_lexemes());
     }
@@ -255,7 +282,7 @@ pub fn prepare_byte_conjugated_grammar_with_slicer(
         grammar,
         lexer: lexer.conjugated_compiled_bytes(permutation)?,
         max_tokens,
-        slicer: slicer.as_ref().map(SlicedBiasComputer::export_wire),
+        slicer: slicer.as_deref().map(SlicedBiasComputer::export_wire),
     }))
 }
 
@@ -1329,6 +1356,17 @@ pub fn compile_direct_mask_map(
     normalize_direct_masks: bool,
 ) -> Result<(BTreeMap<(TokenId, u32), Vec<TokenId>>, ForcedSuffixMap)> {
     use crate::{Matcher, ParserFactory};
+    let has_direct_tokens = match &mixed_grammar {
+        GrammarInit::Prepared(prepared) => prepared
+            .lexer
+            .lexemes
+            .iter()
+            .any(|lexeme| !lexeme.token_ranges.is_empty()),
+        _ => unreachable!(),
+    };
+    if !has_direct_tokens {
+        return Ok((BTreeMap::new(), BTreeMap::new()));
+    }
     let (_, lexer) =
         GrammarInit::Serialized(input.clone()).to_internal(Some(native_oob), limits.clone())?;
     let mut ids = std::collections::BTreeSet::new();

@@ -12,7 +12,9 @@ pub use artifact::{
     canonical_payload_digest, load_trusted_permutation, permutation_commitment, ArtifactBinding,
     MixedArtifact, MixedTokenizerEnv, PreparedMixedGrammar, Scheme3TerminalPolicy,
 };
-pub use deployment::{DeploymentGrammarArtifact, MIXED_PREPARED_GRAMMAR_FORMAT};
+pub use deployment::{
+    DeploymentGrammarArtifact, MIXED_PREPARED_GRAMMAR_FORMAT, MIXED_RELAXED_PREPARED_GRAMMAR_FORMAT,
+};
 pub use llguidance::scheme3::*;
 
 /// Compiler identity required by serialized prepared-grammar artifacts.
