@@ -71,6 +71,16 @@ impl Matcher {
         self.1.clone()
     }
 
+    /// Non-terminalizing health check for short-lived transition reuse. Parser
+    /// and shared DFA errors must make the current and all later hits fall back
+    /// to legacy consume; MatcherState alone cannot see shared lexer errors.
+    pub(crate) fn has_underlying_parser_error(&self) -> bool {
+        match &self.0 {
+            MatcherState::Normal(inner) => inner.parser.parser.get_error().is_some(),
+            MatcherState::Error(_) | MatcherState::Cancelled => true,
+        }
+    }
+
     /// An existing error keeps its original cause after a later cancellation request.
     pub fn is_cancelled(&self) -> bool {
         !matches!(self.0, MatcherState::Error(_))
@@ -345,6 +355,36 @@ impl Matcher {
             MatcherState::Error(e) => Err(anyhow!("{}", e)),
             MatcherState::Cancelled => Err(Cancelled.into()),
         }
+    }
+
+    /// Conservative offline probe: false proves that the ordinary successor
+    /// cannot expose forced bytes; true requires the existing full consume.
+    pub fn token_may_expose_forced_bytes(&mut self, token: TokenId) -> Result<bool> {
+        self.with_inner(|inner| Ok(inner.parser.token_may_expose_forced_bytes(token)))
+    }
+
+    pub(crate) fn token_may_expose_forced_bytes_cached(
+        &mut self,
+        token: TokenId,
+        cache: &mut crate::tokenparser::ForcedByteFilterCache,
+    ) -> Result<bool> {
+        self.with_inner(|inner| {
+            Ok(inner
+                .parser
+                .token_may_expose_forced_bytes_cached(token, cache))
+        })
+    }
+
+    pub(crate) fn filter_forced_byte_candidates(
+        &mut self,
+        mask: &SimpleVob,
+        cache: &crate::tokenparser::ForcedByteFilterCache,
+    ) -> Result<Option<SimpleVob>> {
+        self.with_inner(|inner| Ok(inner.parser.filter_forced_byte_candidates(mask, cache)))
+    }
+
+    pub(crate) fn check_cancellation(&mut self) -> Result<()> {
+        self.with_inner(|_| Ok(()))
     }
 
     pub fn parser_forced_bytes(&mut self) -> Result<Vec<u8>> {

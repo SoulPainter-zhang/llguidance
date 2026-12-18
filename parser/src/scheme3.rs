@@ -7,7 +7,8 @@ pub mod wire;
 use anyhow::{ensure, Result};
 use derivre::RegexAst;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::Arc,
 };
 use toktrie::{SimpleVob, TokEnv, TokTrie, TokenId};
@@ -19,6 +20,7 @@ pub use wire::{
 use crate::{
     api::{GenOptions, GrammarInit, LLGuidanceOptions, NodeProps, ParserLimits, TopLevelGrammar},
     earley::{lexerspec::LexerSpec, Grammar, SlicedBiasComputer},
+    tokenparser::ForcedByteFilterCache,
     GrammarBuilder,
 };
 
@@ -274,6 +276,9 @@ pub fn prepare_byte_conjugated_grammar_with_shared_slicer(
                 }
             }
         }
+        // The loop above can augment otherwise ordinary literal lexemes with
+        // direct special-token ranges after the LexerSpec has been built.
+        lexer.rebuild_direct_token_ranges();
     }
     if let Some(slicer) = &slicer {
         lexer.add_extra_lexemes(&slicer.extra_lexemes());
@@ -292,6 +297,128 @@ pub type ForcedSuffixMap = BTreeMap<(TokenId, Vec<u8>), (Vec<TokenId>, usize, Ve
 pub struct ForcedCollectionStats {
     pub visited_states: u64,
     pub clone_pairs: u64,
+}
+
+const CLOSING_TRANSITION_STASH_LIMIT: usize = 64;
+
+/// Same-parent, post-record transitions. The parent supplies all parser-state
+/// identity implicitly; entries never survive the immediately following main
+/// advance pass and are never shared across grammar/tokenizer compilations.
+struct ClosingTransitionStash {
+    values: HashMap<TokenId, (crate::Matcher, crate::Matcher)>,
+    enabled: bool,
+}
+
+impl ClosingTransitionStash {
+    fn new() -> Self {
+        Self {
+            values: HashMap::new(),
+            enabled: true,
+        }
+    }
+
+    fn disable(&mut self) {
+        self.enabled = false;
+        self.values.clear();
+    }
+
+    fn remove(&mut self, token: TokenId) -> Option<(crate::Matcher, crate::Matcher)> {
+        if self.enabled {
+            self.values.remove(&token)
+        } else {
+            None
+        }
+    }
+}
+
+const MAX_TOKENIZATION_CACHE_ENTRIES: usize = 65_536;
+const MAX_SUFFIX_RECORD_ENTRIES: usize = 65_536;
+const MAX_SUFFIX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct SuffixRecordKey {
+    last: TokenId,
+    native_bytes: Vec<u8>,
+    native_existing: usize,
+    mixed_suffix: Vec<u8>,
+}
+
+/// Only fully successful record_suffix calls enter this compilation-local set.
+/// Parser forcing still runs before lookup; this memoizes only pure map/value
+/// construction. No matcher, parser row, DFA result, or grammar state is stored.
+#[derive(Debug, Default)]
+struct SuffixRecordCache {
+    values: std::collections::HashSet<SuffixRecordKey>,
+    bytes: usize,
+    hits: u64,
+    overflow: u64,
+    disabled: bool,
+}
+
+impl SuffixRecordCache {
+    fn contains(&self, key: &SuffixRecordKey) -> bool {
+        !self.disabled && self.values.contains(key)
+    }
+
+    fn complete(&mut self, key: SuffixRecordKey) {
+        if self.disabled {
+            return;
+        }
+        let cost = std::mem::size_of::<SuffixRecordKey>()
+            + key.native_bytes.len()
+            + key.mixed_suffix.len();
+        if self.values.len() >= MAX_SUFFIX_RECORD_ENTRIES
+            || self.bytes.saturating_add(cost) > MAX_SUFFIX_RECORD_BYTES
+        {
+            self.values.clear();
+            self.bytes = 0;
+            self.disabled = true;
+            self.overflow += 1;
+            return;
+        }
+        let inserted = self.values.insert(key);
+        debug_assert!(inserted, "successful suffix input inserted twice");
+        self.bytes += cost;
+    }
+}
+
+/// Compilation-local memo for pure native tokenization values. The cache is
+/// explicitly threaded through one collector invocation and never stores
+/// matcher state, masks, DFA conclusions, or grammar coverage.
+#[derive(Debug)]
+struct TokenizationCache {
+    values: std::collections::HashMap<Vec<u8>, (Vec<TokenId>, usize)>,
+    hits: u64,
+    misses: u64,
+    overflow: u64,
+    suffix_records: SuffixRecordCache,
+}
+
+impl TokenizationCache {
+    fn new() -> Self {
+        Self {
+            values: std::collections::HashMap::new(),
+            hits: 0,
+            misses: 0,
+            overflow: 0,
+            suffix_records: SuffixRecordCache::default(),
+        }
+    }
+
+    fn tokenize_bytes_marker(&mut self, native: &TokEnv, bytes: &[u8]) -> (Vec<TokenId>, usize) {
+        if let Some(value) = self.values.get(bytes).cloned() {
+            self.hits += 1;
+            return value;
+        }
+        self.misses += 1;
+        let value = native.tokenize_bytes_marker(bytes);
+        if self.values.len() < MAX_TOKENIZATION_CACHE_ENTRIES {
+            self.values.insert(bytes.to_vec(), value.clone());
+        } else {
+            self.overflow += 1;
+        }
+        value
+    }
 }
 
 /// Native forcing encodes direct tokens as `0xff[id]`; mixed byte forcing
@@ -324,6 +451,7 @@ fn native_ordinary_suffix(native: &TokEnv, bytes: &[u8]) -> Option<Vec<u8>> {
 
 fn record_suffix(
     native: &TokEnv,
+    tokenization: &mut TokenizationCache,
     stock: &mut crate::Matcher,
     mixed: &mut crate::Matcher,
     result: &mut ForcedSuffixMap,
@@ -341,6 +469,22 @@ fn record_suffix(
     }
     let native_suffix_with_direct = &native_bytes[native_existing..];
     let mixed_suffix = &mixed_bytes[mixed_existing..];
+    let cache_allowed = !tokenization.suffix_records.disabled
+        && stock.cancellation_handle().is_none()
+        && mixed.cancellation_handle().is_none();
+    let record_key = cache_allowed.then(|| SuffixRecordKey {
+        last,
+        native_bytes: native_bytes.clone(),
+        native_existing,
+        mixed_suffix: mixed_suffix.to_vec(),
+    });
+    let cache_hit = record_key
+        .as_ref()
+        .is_some_and(|key| tokenization.suffix_records.contains(key));
+    if cache_hit {
+        tokenization.suffix_records.hits += 1;
+        return Ok(());
+    }
     // Direct IDs remain exact prepared lexer events and can occur anywhere in
     // the native forced run. A lazy mixed lexeme can expose only the tail of
     // that run, so align its conjugated ordinary bytes by suffix length.
@@ -355,8 +499,8 @@ fn record_suffix(
     let native_suffix = &native_ordinary[native_ordinary.len() - ordinary_suffix_len..];
     let mut native_transport = native_bytes[..native_existing].to_vec();
     native_transport.extend_from_slice(native_suffix);
-    let (full, full_fixed) = native.tokenize_bytes_marker(&native_transport);
-    let (suffix, suffix_fixed) = native.tokenize_bytes_marker(native_suffix);
+    let (full, full_fixed) = tokenization.tokenize_bytes_marker(&native, &native_transport);
+    let (suffix, suffix_fixed) = tokenization.tokenize_bytes_marker(&native, native_suffix);
     let key = (last, mixed_suffix.to_vec());
     let value = (full, full_fixed, suffix, suffix_fixed);
     if let Some(previous) = result.insert(key, value.clone()) {
@@ -376,8 +520,10 @@ fn record_suffix(
             native.tok_trie().decode_raw(&[last])
         };
         full_bytes.extend(prefix_native);
-        let (prefix_full, prefix_full_fixed) = native.tokenize_bytes_marker(&full_bytes);
-        let (prefix_suffix, prefix_suffix_fixed) = native.tokenize_bytes_marker(prefix_native);
+        let (prefix_full, prefix_full_fixed) =
+            tokenization.tokenize_bytes_marker(&native, &full_bytes);
+        let (prefix_suffix, prefix_suffix_fixed) =
+            tokenization.tokenize_bytes_marker(&native, prefix_native);
         let key = (last, mixed_suffix[..prefix_len].to_vec());
         let value = (
             prefix_full,
@@ -390,17 +536,19 @@ fn record_suffix(
         }
     }
     for split in 1..ordinary_suffix_len {
-        let (prefix, _) = native.tokenize_bytes_marker(&native_suffix[..split]);
+        let (prefix, _) = tokenization.tokenize_bytes_marker(&native, &native_suffix[..split]);
         let Some(&split_last) = prefix.last() else {
             continue;
         };
         let split_native = &native_suffix[split..];
         let mut full_bytes = native.tok_trie().decode_raw(&[split_last]);
         full_bytes.extend(split_native);
-        let (split_full, split_full_fixed) = native.tokenize_bytes_marker(&full_bytes);
+        let (split_full, split_full_fixed) =
+            tokenization.tokenize_bytes_marker(&native, &full_bytes);
         // A full canonical retokenization need not preserve split_last. The
         // stock parser then deliberately falls back to split_suffix below.
-        let (split_suffix, split_suffix_fixed) = native.tokenize_bytes_marker(split_native);
+        let (split_suffix, split_suffix_fixed) =
+            tokenization.tokenize_bytes_marker(&native, split_native);
         let split_key = (split_last, mixed_suffix[split..].to_vec());
         let split_value = (
             split_full,
@@ -415,7 +563,137 @@ fn record_suffix(
             );
         }
     }
+    if let Some(key) = record_key {
+        tokenization.suffix_records.complete(key);
+    }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ChoiceTokenMetadata {
+    rank: u8,
+    len_bucket: u8,
+    closes_structure: bool,
+}
+
+/// Decode each vocabulary token once per structural LE7 compilation. The main
+/// BFS can then rank hundreds of millions of mask entries without repeating
+/// token decoding and byte classification for every parser state.
+fn build_choice_token_metadata(native: &TokEnv) -> Vec<ChoiceTokenMetadata> {
+    (0..native.tok_trie().vocab_size() as TokenId)
+        .map(|token| {
+            let bytes = native.tok_trie().decode_raw(&[token]);
+            let single_digit = bytes.len() == 1 && bytes[0].is_ascii_digit();
+            let rank = if bytes.iter().any(|b| matches!(b, b'}' | b']' | b'"' | b':')) {
+                0
+            } else if single_digit {
+                1
+            } else if bytes.len() == 1 {
+                2
+            } else {
+                3
+            };
+            ChoiceTokenMetadata {
+                rank,
+                len_bucket: bytes.len().min(4) as u8,
+                closes_structure: bytes.iter().any(|b| matches!(b, b'"' | b'}' | b']')),
+            }
+        })
+        .collect()
+}
+
+const CHOICE_CATEGORY_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+const CHOICE_CATEGORY_COUNT: usize = 4 * 5;
+
+struct ChoiceTokenCategories {
+    cells: Vec<SimpleVob>,
+    closer: Option<SimpleVob>,
+}
+
+fn build_choice_token_categories(
+    native: &TokEnv,
+    metadata: &[ChoiceTokenMetadata],
+) -> ChoiceTokenCategories {
+    let empty = native.tok_trie().alloc_token_set();
+    let bytes_per_mask = empty.as_slice().len() * std::mem::size_of::<u32>();
+    let total_bytes = bytes_per_mask.checked_mul(CHOICE_CATEGORY_COUNT + 1);
+    if total_bytes.is_none_or(|bytes| bytes > CHOICE_CATEGORY_BYTE_LIMIT) {
+        return ChoiceTokenCategories {
+            cells: Vec::new(),
+            closer: None,
+        };
+    }
+    drop(empty);
+    let mut cells: Vec<SimpleVob> = (0..CHOICE_CATEGORY_COUNT)
+        .map(|_| native.tok_trie().alloc_token_set())
+        .collect();
+    let mut closer = native.tok_trie().alloc_token_set();
+    for (token, token_metadata) in metadata.iter().enumerate() {
+        let category = token_metadata.rank as usize * 5 + token_metadata.len_bucket as usize;
+        cells[category].allow_token(token as TokenId);
+        if token_metadata.closes_structure {
+            closer.allow_token(token as TokenId);
+        }
+    }
+    ChoiceTokenCategories {
+        cells,
+        closer: Some(closer),
+    }
+}
+
+fn legacy_large_structural_choices(
+    mask: &SimpleVob,
+    metadata: &[ChoiceTokenMetadata],
+) -> Vec<TokenId> {
+    let mut choices = Vec::new();
+    let mut representatives = std::collections::BTreeMap::new();
+    mask.iter_set_entries(|raw_token| {
+        let token = raw_token as TokenId;
+        let token_metadata = metadata[token as usize];
+        if token_metadata.closes_structure {
+            choices.push(token);
+        }
+        representatives
+            .entry((token_metadata.rank, token_metadata.len_bucket))
+            .or_insert(token);
+    });
+    choices.extend(representatives.into_values());
+    choices.sort_unstable();
+    choices.dedup();
+    choices
+}
+
+fn dense_large_structural_choices(
+    mask: &SimpleVob,
+    categories: &ChoiceTokenCategories,
+) -> Option<Vec<TokenId>> {
+    let closer = categories.closer.as_ref()?;
+    if closer.len() != mask.len()
+        || categories.cells.len() != CHOICE_CATEGORY_COUNT
+        || categories.cells.iter().any(|cell| cell.len() != mask.len())
+    {
+        return None;
+    }
+    let mut choices = Vec::new();
+    let mut close_choices = mask.clone();
+    close_choices.and(closer);
+    close_choices.iter_set_entries(|token| choices.push(token as TokenId));
+    // The cell partition and mask traversal are both token-ID ordered. Taking
+    // the first intersection exactly reproduces the legacy or_insert winner.
+    for cell in &categories.cells {
+        if let Some(token) = mask.first_bit_set_here_and_in(cell) {
+            choices.push(token as TokenId);
+        }
+    }
+    choices.sort_unstable();
+    choices.dedup();
+    Some(choices)
+}
+
+fn mask_token_choices(mask: &SimpleVob) -> Vec<TokenId> {
+    let mut choices = Vec::with_capacity(mask.num_set());
+    mask.iter_set_entries(|token| choices.push(token as TokenId));
+    choices
 }
 
 /// Record native token-healing transport for every successor that immediately
@@ -424,6 +702,7 @@ fn record_suffix(
 /// map: an unqueued token can be the final character of a bounded string or key.
 fn record_forced_successors(
     native: &TokEnv,
+    tokenization: &mut TokenizationCache,
     stock: &mut crate::Matcher,
     mixed: &mut crate::Matcher,
     mask: &SimpleVob,
@@ -433,20 +712,114 @@ fn record_forced_successors(
     if !stock.parser_forced_bytes()?.is_empty() {
         return Ok(());
     }
-    let mut choices = Vec::new();
-    mask.iter_set_entries(|token| choices.push(token as TokenId));
-    for token in choices {
+    let choices = mask_token_choices(mask);
+    record_forced_successor_choices(
+        native,
+        tokenization,
+        stock,
+        mixed,
+        Some(&choices),
+        mask,
+        result,
+        stats,
+        None,
+        None,
+    )
+}
+
+/// Process candidates in ascending token order. With a batch cache, retain the
+/// original mask and materialize only conservative survivors; otherwise reuse
+/// an existing ordered snapshot or construct it only on the fallback path.
+fn record_forced_successor_choices(
+    native: &TokEnv,
+    tokenization: &mut TokenizationCache,
+    stock: &mut crate::Matcher,
+    mixed: &mut crate::Matcher,
+    choices: Option<&[TokenId]>,
+    mask: &SimpleVob,
+    result: &mut ForcedSuffixMap,
+    stats: &mut ForcedCollectionStats,
+    mut filter_cache: Option<&mut ForcedByteFilterCache>,
+    mut closing_stash: Option<&mut ClosingTransitionStash>,
+) -> Result<()> {
+    // Both callers preserve the legacy late parser_forced_bytes guard before
+    // entering this helper, so there is exactly one forcing query per path.
+    let batch_candidates = match filter_cache.as_deref() {
+        Some(cache) => stock.filter_forced_byte_candidates(mask, cache)?,
+        None => None,
+    };
+    let candidate_count = choices.map_or_else(|| mask.num_set(), |choices| choices.len());
+    let filtered_choices;
+    let original_choices: Cow<'_, [TokenId]>;
+    let active_choices = if let Some(candidate_mask) = &batch_candidates {
+        filtered_choices = mask_token_choices(candidate_mask);
+        debug_assert!(filtered_choices.len() <= candidate_count);
+        let batch_filtered = candidate_count - filtered_choices.len();
+        filter_cache.as_deref_mut().expect("batch cache").hits += batch_filtered as u64;
+        filtered_choices.as_slice()
+    } else {
+        original_choices = match choices {
+            Some(choices) => Cow::Borrowed(choices),
+            None => Cow::Owned(mask_token_choices(mask)),
+        };
+        original_choices.as_ref()
+    };
+    for &token in active_choices {
+        let may_expose = if let Some(cache) = filter_cache.as_deref_mut() {
+            stock.token_may_expose_forced_bytes_cached(token, cache)?
+        } else {
+            stock.token_may_expose_forced_bytes(token)?
+        };
+        if !may_expose {
+            continue;
+        }
         let mut next_stock = stock.clone();
         stats.clone_pairs += 1;
-        if next_stock.consume_token(token).is_err() || next_stock.parser_forced_bytes()?.is_empty()
-        {
+        let stock_forced = if next_stock.consume_token(token).is_err() {
+            if let Some(stash) = closing_stash.as_deref_mut() {
+                stash.disable();
+            }
+            Vec::new()
+        } else {
+            next_stock.parser_forced_bytes()?
+        };
+        if stock_forced.is_empty() {
             continue;
         }
         let mut next_mixed = mixed.clone();
         stats.clone_pairs += 1;
         if next_mixed.consume_token(token).is_ok() {
-            record_suffix(native, &mut next_stock, &mut next_mixed, result)?;
+            record_suffix(
+                native,
+                tokenization,
+                &mut next_stock,
+                &mut next_mixed,
+                result,
+            )?;
+            if let Some(stash) = closing_stash.as_deref_mut() {
+                let raw_closer = native
+                    .tok_trie()
+                    .decode_raw(&[token])
+                    .iter()
+                    .any(|b| matches!(b, b'"' | b'}' | b']'));
+                if stash.enabled && raw_closer {
+                    if stash.values.len() >= CLOSING_TRANSITION_STASH_LIMIT {
+                        stash.disable();
+                    } else {
+                        let previous = stash.values.insert(token, (next_stock, next_mixed));
+                        debug_assert!(previous.is_none());
+                    }
+                }
+            }
+        } else if let Some(stash) = closing_stash.as_deref_mut() {
+            stash.disable();
         }
+    }
+    if batch_candidates.is_some() {
+        // Cache-hit wrappers used to sample cancellation per candidate. The
+        // batch path must still fail the whole compilation before publishing
+        // its local map when cancellation arrives during the shortened loop.
+        stock.check_cancellation()?;
     }
     Ok(())
 }
@@ -493,6 +866,7 @@ fn needs_structured_object_witness(input: &TopLevelGrammar) -> bool {
 /// preparation error; a partial map is never returned.
 fn collect_structured_object_witnesses(
     native: &TokEnv,
+    tokenization: &mut TokenizationCache,
     initial_stock: crate::Matcher,
     initial_mixed: crate::Matcher,
     result: &mut ForcedSuffixMap,
@@ -523,7 +897,7 @@ fn collect_structured_object_witnesses(
     let mut queue = VecDeque::from([(initial_stock, initial_mixed, false)]);
     let mut visited = BTreeSet::new();
     while let Some((mut stock, mut mixed, mut skip_generic)) = queue.pop_front() {
-        record_suffix(native, &mut stock, &mut mixed, result)?;
+        record_suffix(native, tokenization, &mut stock, &mut mixed, result)?;
         let mut forced_steps = 0;
         loop {
             let forced = stock.parser_forced_bytes()?;
@@ -549,12 +923,18 @@ fn collect_structured_object_witnesses(
                     if combined_stock.consume_token(ids[0]).is_ok()
                         && combined_mixed.consume_token(ids[0]).is_ok()
                     {
-                        record_suffix(native, &mut combined_stock, &mut combined_mixed, result)?;
+                        record_suffix(
+                            native,
+                            tokenization,
+                            &mut combined_stock,
+                            &mut combined_mixed,
+                            result,
+                        )?;
                         queue.push_back((combined_stock, combined_mixed, skip_generic));
                     }
                 }
             }
-            let tokens = native.tokenize_bytes_marker(&forced).0;
+            let tokens = tokenization.tokenize_bytes_marker(&native, &forced).0;
             let Some(&token) = tokens.first() else { break };
             let native_result = stock.consume_token(token);
             let mixed_result = mixed.consume_token(token);
@@ -571,7 +951,7 @@ fn collect_structured_object_witnesses(
                 remaining < forced.len(),
                 "open-world forced witness did not advance"
             );
-            record_suffix(native, &mut stock, &mut mixed, result)?;
+            record_suffix(native, tokenization, &mut stock, &mut mixed, result)?;
         }
         let last = mixed.last_token_id()?;
         let visit = (
@@ -590,7 +970,15 @@ fn collect_structured_object_witnesses(
         stats.visited_states += 1;
         if let Ok(mask) = stock.compute_mask() {
             if mask.num_set() > 32 {
-                record_forced_successors(native, &mut stock, &mut mixed, &mask, result, stats)?;
+                record_forced_successors(
+                    native,
+                    tokenization,
+                    &mut stock,
+                    &mut mixed,
+                    &mask,
+                    result,
+                    stats,
+                )?;
             }
         }
         let last_bytes = if last == TokenId::MAX {
@@ -634,7 +1022,13 @@ fn collect_structured_object_witnesses(
                 if token_bytes.iter().any(|b| matches!(b, b'}' | b']')) {
                     next_skip_generic = false;
                 }
-                record_suffix(native, &mut next_stock, &mut next_mixed, result)?;
+                record_suffix(
+                    native,
+                    tokenization,
+                    &mut next_stock,
+                    &mut next_mixed,
+                    result,
+                )?;
             }
             if accepted {
                 if kind == 1 {
@@ -655,6 +1049,7 @@ fn collect_structured_object_witnesses(
 /// structural body is reachable only after a direct control-marker chain.
 fn direct_gen_seed_states(
     native: &TokEnv,
+    tokenization: &mut TokenizationCache,
     initial_stock: &crate::Matcher,
     initial_mixed: &crate::Matcher,
     direct_ids: &BTreeSet<TokenId>,
@@ -687,7 +1082,7 @@ fn direct_gen_seed_states(
             "direct gen seed state cap reached ({})",
             limits.max_direct_tail_states
         );
-        record_suffix(native, &mut stock, &mut mixed, result)?;
+        record_suffix(native, tokenization, &mut stock, &mut mixed, result)?;
         seeds.push((stock.clone(), mixed.clone(), depth));
         if depth >= limits.max_direct_tail_depth {
             continue;
@@ -716,6 +1111,7 @@ fn direct_gen_seed_states(
 /// limits make incomplete witness collection a preparation error.
 fn collect_bounded_direct_witnesses(
     native: &TokEnv,
+    tokenization: &mut TokenizationCache,
     initial_stock: &crate::Matcher,
     initial_mixed: &crate::Matcher,
     direct_ids: &BTreeSet<TokenId>,
@@ -747,7 +1143,7 @@ fn collect_bounded_direct_witnesses(
                 }
             }
         }
-        record_suffix(native, &mut stock, &mut mixed, result)?;
+        record_suffix(native, tokenization, &mut stock, &mut mixed, result)?;
         let visit = (
             stock.mask_state_key()?,
             mixed.mask_state_key()?,
@@ -767,7 +1163,7 @@ fn collect_bounded_direct_witnesses(
 
         let forced = stock.parser_forced_bytes()?;
         if !forced.is_empty() {
-            let tokens = native.tokenize_bytes_marker(&forced).0;
+            let tokens = tokenization.tokenize_bytes_marker(&native, &forced).0;
             let Some(&token) = tokens.first() else {
                 anyhow::bail!("recursive direct witness has un-tokenizable forced bytes");
             };
@@ -885,12 +1281,20 @@ pub fn compile_forced_token_map_with_stats(
     let mut visited = BTreeSet::new();
     let mut result = BTreeMap::new();
     let mut stats = ForcedCollectionStats::default();
+    let mut tokenization = TokenizationCache::new();
+    let mut filter_cache = ForcedByteFilterCache::default();
     // Seed the initial forced literal, then statically abstract string closing
     // over an ordinary last-token representative. This avoids text-length BFS.
     let mut initial_stock = Matcher::new(native_factory.create_parser(input.clone()));
     let mut initial_mixed =
         Matcher::new(mixed_factory.create_parser_from_init_default(mixed_grammar.clone()));
-    record_suffix(&native, &mut initial_stock, &mut initial_mixed, &mut result)?;
+    record_suffix(
+        &native,
+        &mut tokenization,
+        &mut initial_stock,
+        &mut initial_mixed,
+        &mut result,
+    )?;
     let quote_key = result
         .iter()
         .find(|((last, _), (_, _, suffix, _))| {
@@ -898,7 +1302,7 @@ pub fn compile_forced_token_map_with_stats(
         })
         .map(|((_, bytes), _)| bytes.clone());
     if let Some(mixed_quote) = quote_key {
-        let (native_quote, quote_fixed) = native.tokenize_bytes_marker(b"\"");
+        let (native_quote, quote_fixed) = tokenization.tokenize_bytes_marker(&native, b"\"");
         let mut representative = None;
         for token in 0..native.tok_trie().vocab_size() as TokenId {
             let last_bytes = native.tok_trie().decode_raw(&[token]);
@@ -907,7 +1311,7 @@ pub fn compile_forced_token_map_with_stats(
             }
             let mut full_bytes = last_bytes;
             full_bytes.push(b'"');
-            let (full, full_fixed) = native.tokenize_bytes_marker(&full_bytes);
+            let (full, full_fixed) = tokenization.tokenize_bytes_marker(&native, &full_bytes);
             if full.first() == Some(&token) {
                 representative = Some((token, full, full_fixed));
                 break;
@@ -934,6 +1338,10 @@ pub fn compile_forced_token_map_with_stats(
         _ => unreachable!(),
     };
     structural_json |= has_gen_grammar;
+    // Lazy initialization avoids decoding the full vocabulary for structural
+    // grammars that return early or only ever reach small masks.
+    let mut choice_metadata = None;
+    let mut choice_categories = None;
     let direct_ids: BTreeSet<TokenId> = mixed_lexer
         .lexemes
         .iter()
@@ -965,31 +1373,31 @@ pub fn compile_forced_token_map_with_stats(
         // not sufficient. This is linear in literal bytes, not a vocabulary or
         // token-prefix BFS.
         for split in 1..native_literal.len() {
-            let (prefix, _) = native.tokenize_bytes_marker(&native_literal[..split]);
+            let (prefix, _) = tokenization.tokenize_bytes_marker(&native, &native_literal[..split]);
             let Some(&last) = prefix.last() else { continue };
             let suffix_native = &native_literal[split..];
             let suffix_mixed = &mixed_literal[split..];
             let mut full_bytes = native.tok_trie().decode_raw(&[last]);
             full_bytes.extend(suffix_native);
-            let (full, full_fixed) = native.tokenize_bytes_marker(&full_bytes);
+            let (full, full_fixed) = tokenization.tokenize_bytes_marker(&native, &full_bytes);
             if full.first() != Some(&last) {
                 continue;
             }
-            let (suffix, suffix_fixed) = native.tokenize_bytes_marker(suffix_native);
+            let (suffix, suffix_fixed) = tokenization.tokenize_bytes_marker(&native, suffix_native);
             let key = (last, suffix_mixed.to_vec());
             let value = (full, full_fixed, suffix, suffix_fixed);
             if let Some(previous) = result.insert(key, value.clone()) {
                 anyhow::ensure!(previous == value, "conflicting split literal suffix");
             }
         }
-        let (suffix, suffix_fixed) = native.tokenize_bytes_marker(&native_literal);
+        let (suffix, suffix_fixed) = tokenization.tokenize_bytes_marker(&native, &native_literal);
         for last in 0..native.tok_trie().vocab_size() as TokenId {
             let mut full_bytes = native.tok_trie().decode_raw(&[last]);
             if full_bytes.is_empty() {
                 continue;
             }
             full_bytes.extend(&native_literal);
-            let (full, full_fixed) = native.tokenize_bytes_marker(&full_bytes);
+            let (full, full_fixed) = tokenization.tokenize_bytes_marker(&native, &full_bytes);
             if full.first() != Some(&last) {
                 continue;
             }
@@ -1011,14 +1419,16 @@ pub fn compile_forced_token_map_with_stats(
                 if native_literal.is_empty() || mixed_literal.is_empty() {
                     continue;
                 }
-                let (suffix, suffix_fixed) = native.tokenize_bytes_marker(&native_literal);
+                let (suffix, suffix_fixed) =
+                    tokenization.tokenize_bytes_marker(&native, &native_literal);
                 for last in 0..native.tok_trie().vocab_size() as TokenId {
                     let mut full_bytes = native.tok_trie().decode_raw(&[last]);
                     if full_bytes.is_empty() {
                         continue;
                     }
                     full_bytes.extend(&native_literal);
-                    let (full, full_fixed) = native.tokenize_bytes_marker(&full_bytes);
+                    let (full, full_fixed) =
+                        tokenization.tokenize_bytes_marker(&native, &full_bytes);
                     if full.first() != Some(&last) {
                         continue;
                     }
@@ -1035,6 +1445,7 @@ pub fn compile_forced_token_map_with_stats(
     if recursive_grammar && needs_structured_object_witness(&input) {
         collect_structured_object_witnesses(
             &native,
+            &mut tokenization,
             initial_stock,
             initial_mixed,
             &mut result,
@@ -1044,17 +1455,23 @@ pub fn compile_forced_token_map_with_stats(
     }
     if recursive_grammar {
         if !direct_ids.is_empty() {
+            let literal_tokens = literal_pairs
+                .iter()
+                .filter_map(|(literal, _)| {
+                    tokenization
+                        .tokenize_bytes_marker(&native, literal)
+                        .0
+                        .first()
+                        .copied()
+                })
+                .collect();
             collect_bounded_direct_witnesses(
                 &native,
+                &mut tokenization,
                 &initial_stock,
                 &initial_mixed,
                 &direct_ids,
-                &literal_pairs
-                    .iter()
-                    .filter_map(|(literal, _)| {
-                        native.tokenize_bytes_marker(literal).0.first().copied()
-                    })
-                    .collect(),
+                &literal_tokens,
                 mixed_factory.limits(),
                 &mut result,
                 None,
@@ -1066,6 +1483,7 @@ pub fn compile_forced_token_map_with_stats(
     if has_gen_grammar {
         let seed_states = direct_gen_seed_states(
             &native,
+            &mut tokenization,
             &initial_stock,
             &initial_mixed,
             &direct_ids,
@@ -1127,7 +1545,9 @@ pub fn compile_forced_token_map_with_stats(
                             .iter()
                             .map(|part| part.as_str())
                             .collect::<String>();
-                        let mut ids = native.tokenize_bytes_marker(bytes.as_bytes()).0;
+                        let mut ids = tokenization
+                            .tokenize_bytes_marker(&native, bytes.as_bytes())
+                            .0;
                         if ids.len() == 1 && native.tok_trie().is_special_token(ids[0]) {
                             ids = native.tok_trie().greedy_tokenize(bytes.as_bytes());
                         }
@@ -1142,7 +1562,13 @@ pub fn compile_forced_token_map_with_stats(
                                 consumed = false;
                                 break;
                             }
-                            record_suffix(&native, &mut stock_seed, &mut mixed_seed, &mut result)?;
+                            record_suffix(
+                                &native,
+                                &mut tokenization,
+                                &mut stock_seed,
+                                &mut mixed_seed,
+                                &mut result,
+                            )?;
                         }
                         // A direct marker chain can end immediately before a
                         // lazy `%json` body. There is then neither an ordinary
@@ -1175,6 +1601,17 @@ pub fn compile_forced_token_map_with_stats(
         let _ = mixed.parser_forced_bytes()?;
         let mixed_forced = mixed.current_forced_bytes()?;
         let last = mixed.last_token_id()?;
+        let pre_visit = (
+            stock.mask_state_key()?,
+            mixed.mask_state_key()?,
+            mixed_forced.clone(),
+            last,
+        );
+        // Only previously successful states can be skipped. Errors still take
+        // the legacy compute_mask path and are never inserted into visited.
+        if visited.contains(&pre_visit) {
+            continue;
+        }
         let mask = match stock.compute_mask() {
             Ok(mask) => mask,
             Err(_) => continue,
@@ -1185,19 +1622,48 @@ pub fn compile_forced_token_map_with_stats(
             mixed_forced.clone(),
             last,
         );
+        debug_assert_eq!(
+            pre_visit, visit,
+            "LE7 visit tuple changed across compute_mask"
+        );
+        // Keep the legacy post-mask insertion as the correctness fallback for
+        // newly observed states; pre-key equality is audited over all states.
         if !visited.insert(visit) {
             continue;
         }
         stats.visited_states += 1;
-        record_suffix(&native, &mut stock, &mut mixed, &mut result)?;
-        if mask.num_set() > 32 && native_forced.is_empty() {
-            record_forced_successors(
+        record_suffix(
+            &native,
+            &mut tokenization,
+            &mut stock,
+            &mut mixed,
+            &mut result,
+        )?;
+        let parent_closing =
+            !has_gen_grammar && structural_json && mask.num_set() > 512 && native_forced.is_empty();
+        let mut closing_stash = if parent_closing
+            && stock.cancellation_handle().is_none()
+            && mixed.cancellation_handle().is_none()
+        {
+            Some(ClosingTransitionStash::new())
+        } else {
+            None
+        };
+        if mask.num_set() > 32
+            && native_forced.is_empty()
+            && stock.parser_forced_bytes()?.is_empty()
+        {
+            record_forced_successor_choices(
                 &native,
+                &mut tokenization,
                 &mut stock,
                 &mut mixed,
+                None,
                 &mask,
                 &mut result,
                 &mut stats,
+                Some(&mut filter_cache),
+                closing_stash.as_mut(),
             )?;
         }
         let mut choices = Vec::new();
@@ -1235,32 +1701,20 @@ pub fn compile_forced_token_map_with_stats(
                 choices.dedup();
             }
         } else if !native_forced.is_empty() {
-            if let Some(&token) = native.tokenize_bytes_marker(&native_forced).0.first() {
+            if let Some(&token) = tokenization
+                .tokenize_bytes_marker(&native, &native_forced)
+                .0
+                .first()
+            {
                 choices.push(token);
             }
         } else if structural_json {
-            let mut representatives = std::collections::BTreeMap::new();
-            mask.iter_set_entries(|token| {
-                let bytes = native.tok_trie().decode_raw(&[token as TokenId]);
-                if bytes.iter().any(|b| matches!(b, b'"' | b'}' | b']')) {
-                    choices.push(token as TokenId);
-                }
-                let rank = if bytes.iter().any(|b| matches!(b, b'}' | b']' | b'"' | b':')) {
-                    0
-                } else if bytes.len() == 1 && bytes[0].is_ascii_digit() {
-                    1
-                } else if bytes.len() == 1 {
-                    2
-                } else {
-                    3
-                };
-                representatives
-                    .entry((rank, bytes.len().min(4)))
-                    .or_insert(token as TokenId);
-            });
-            choices.extend(representatives.into_values());
-            choices.sort_unstable();
-            choices.dedup();
+            let metadata =
+                choice_metadata.get_or_insert_with(|| build_choice_token_metadata(&native));
+            let categories = choice_categories
+                .get_or_insert_with(|| build_choice_token_categories(&native, metadata));
+            choices = dense_large_structural_choices(&mask, categories)
+                .unwrap_or_else(|| legacy_large_structural_choices(&mask, metadata));
         }
         // Representative pruning is for ordinary data bytes. A direct-ID event
         // is a semantic successor even when a large free-text mask leaves no
@@ -1273,71 +1727,122 @@ pub fn compile_forced_token_map_with_stats(
         choices.sort_unstable();
         choices.dedup();
         for token in choices {
-            let mut next_stock = stock.clone();
-            let mut next_mixed = mixed.clone();
-            stats.clone_pairs += 1;
-            if next_stock.consume_token(token).is_ok() && next_mixed.consume_token(token).is_ok() {
-                let token_bytes = native.tok_trie().decode_raw(&[token]);
-                let closing_only = !has_gen_grammar
-                    && structural_json
-                    && mask.num_set() > 512
-                    && native_forced.is_empty()
-                    && token_bytes.iter().any(|b| matches!(b, b'"' | b'}' | b']'));
-                if closing_only {
-                    let mut made_structural_progress = false;
-                    loop {
-                        record_suffix(&native, &mut next_stock, &mut next_mixed, &mut result)?;
-                        let forced = next_stock.parser_forced_bytes()?;
-                        if forced.is_empty() {
-                            break;
-                        }
-                        made_structural_progress = true;
-                        let Some(&next_token) = native.tokenize_bytes_marker(&forced).0.first()
-                        else {
-                            break;
-                        };
-                        next_stock.consume_token(next_token)?;
-                        next_mixed.consume_token(next_token)?;
-                        let remaining = next_stock.parser_forced_bytes()?.len();
-                        if remaining >= forced.len() {
-                            break;
-                        }
-                    }
-                    // Braces and brackets are ordinary content while a JSON
-                    // string remains open. Requeue only after the token really
-                    // closed the string and forced structure advanced; otherwise
-                    // this becomes unbounded free-string token-prefix BFS.
-                    if object_json
-                        && made_structural_progress
-                        && next_stock.parser_forced_bytes()?.is_empty()
-                        && next_stock
-                            .compute_mask()
-                            .is_ok_and(|next_mask| next_mask.num_set() > 0)
-                    {
-                        queue.push_back((next_stock, next_mixed));
+            let cached_pair = closing_stash.as_mut().and_then(|stash| {
+                if stash.enabled
+                    && stash.values.contains_key(&token)
+                    && (stock.has_underlying_parser_error() || mixed.has_underlying_parser_error())
+                {
+                    stash.disable();
+                }
+                stash.remove(token)
+            });
+            let cached_used = cached_pair.is_some();
+            let (mut next_stock, mut next_mixed) = if let Some(pair) = cached_pair {
+                // Preserve the legacy logical count although both physical
+                // clone/consume pairs already ran in the successor pass.
+                stats.clone_pairs += 1;
+                pair
+            } else {
+                let mut next_stock = stock.clone();
+                stats.clone_pairs += 1;
+                if next_stock.consume_token(token).is_err() {
+                    if let Some(stash) = closing_stash.as_mut() {
+                        stash.disable();
                     }
                     continue;
                 }
-                let next_nested = has_gen_grammar && next_stock.parser_in_nested_grammar()?;
-                if !has_gen_grammar || next_nested {
+                // Do not clone mixed when the native successor is rejected.
+                let mut next_mixed = mixed.clone();
+                if next_mixed.consume_token(token).is_err() {
+                    if let Some(stash) = closing_stash.as_mut() {
+                        stash.disable();
+                    }
+                    continue;
+                }
+                (next_stock, next_mixed)
+            };
+            let token_bytes = native.tok_trie().decode_raw(&[token]);
+            let closing_only =
+                parent_closing && token_bytes.iter().any(|b| matches!(b, b'"' | b'}' | b']'));
+            debug_assert!(!cached_used || closing_only);
+            if closing_only {
+                let mut made_structural_progress = false;
+                let mut suffix_recorded = cached_used;
+                loop {
+                    if !suffix_recorded {
+                        record_suffix(
+                            &native,
+                            &mut tokenization,
+                            &mut next_stock,
+                            &mut next_mixed,
+                            &mut result,
+                        )?;
+                    }
+                    // Only the first record was already done by successor;
+                    // later post-forced-consume iterations still record.
+                    suffix_recorded = false;
+                    let forced = next_stock.parser_forced_bytes()?;
+                    if forced.is_empty() {
+                        break;
+                    }
+                    made_structural_progress = true;
+                    let Some(&next_token) = tokenization
+                        .tokenize_bytes_marker(&native, &forced)
+                        .0
+                        .first()
+                    else {
+                        break;
+                    };
+                    next_stock.consume_token(next_token)?;
+                    next_mixed.consume_token(next_token)?;
+                    let remaining = next_stock.parser_forced_bytes()?.len();
+                    if remaining >= forced.len() {
+                        break;
+                    }
+                }
+                // Braces and brackets are ordinary content while a JSON
+                // string remains open. Requeue only after the token really
+                // closed the string and forced structure advanced; otherwise
+                // this becomes unbounded free-string token-prefix BFS.
+                if object_json
+                    && made_structural_progress
+                    && next_stock.parser_forced_bytes()?.is_empty()
+                    && next_stock
+                        .compute_mask()
+                        .is_ok_and(|next_mask| next_mask.num_set() > 0)
+                {
                     queue.push_back((next_stock, next_mixed));
-                } else {
-                    loop {
-                        record_suffix(&native, &mut next_stock, &mut next_mixed, &mut result)?;
-                        let forced = next_stock.parser_forced_bytes()?;
-                        if forced.is_empty() {
-                            break;
-                        }
-                        let Some(&next_token) = native.tokenize_bytes_marker(&forced).0.first()
-                        else {
-                            break;
-                        };
-                        next_stock.consume_token(next_token)?;
-                        next_mixed.consume_token(next_token)?;
-                        let remaining = next_stock.parser_forced_bytes()?.len();
-                        if remaining >= forced.len() {
-                            break;
-                        }
+                }
+                continue;
+            }
+            let next_nested = has_gen_grammar && next_stock.parser_in_nested_grammar()?;
+            if !has_gen_grammar || next_nested {
+                queue.push_back((next_stock, next_mixed));
+            } else {
+                loop {
+                    record_suffix(
+                        &native,
+                        &mut tokenization,
+                        &mut next_stock,
+                        &mut next_mixed,
+                        &mut result,
+                    )?;
+                    let forced = next_stock.parser_forced_bytes()?;
+                    if forced.is_empty() {
+                        break;
+                    }
+                    let Some(&next_token) = tokenization
+                        .tokenize_bytes_marker(&native, &forced)
+                        .0
+                        .first()
+                    else {
+                        break;
+                    };
+                    next_stock.consume_token(next_token)?;
+                    next_mixed.consume_token(next_token)?;
+                    let remaining = next_stock.parser_forced_bytes()?.len();
+                    if remaining >= forced.len() {
+                        break;
                     }
                 }
             }
@@ -1385,13 +1890,14 @@ pub fn compile_direct_mask_map(
     stock_factory.quiet();
     let mut direct_result = BTreeMap::new();
     let mut suffix_result = BTreeMap::new();
+    let mut tokenization = TokenizationCache::new();
     if !ids.is_empty() {
         let literal_tokens: BTreeSet<TokenId> = (0..lexer.lexemes.len())
             .filter_map(|index| {
                 let literal =
                     lexer.literal_bytes(crate::earley::lexerspec::LexemeIdx::new(index))?;
-                native_stock
-                    .tokenize_bytes_marker(&literal)
+                tokenization
+                    .tokenize_bytes_marker(&native_stock, &literal)
                     .0
                     .first()
                     .copied()
@@ -1405,6 +1911,7 @@ pub fn compile_direct_mask_map(
         let mut witness_stats = ForcedCollectionStats::default();
         collect_bounded_direct_witnesses(
             &native_stock,
+            &mut tokenization,
             &initial_stock,
             &initial_mixed,
             &ids,
@@ -1483,10 +1990,16 @@ pub fn compile_direct_mask_map(
             // first successor: that optional query mutates lazy forcing state
             // and makes subsequent collection differ from deployed replay.
             if !first_forced_state {
-                record_suffix(&native_stock, &mut stock, &mut mixed, &mut suffix_result)?;
+                record_suffix(
+                    &native_stock,
+                    &mut tokenization,
+                    &mut stock,
+                    &mut mixed,
+                    &mut suffix_result,
+                )?;
             }
             first_forced_state = false;
-            let (tokens, _) = native_stock.tokenize_bytes_marker(&native_forced);
+            let (tokens, _) = tokenization.tokenize_bytes_marker(&native_stock, &native_forced);
             if tokens.is_empty() {
                 break;
             }
@@ -1522,7 +2035,13 @@ pub fn compile_direct_mask_map(
                 continue;
             }
             if !stock.parser_forced_bytes()?.is_empty() {
-                record_suffix(&native_stock, &mut stock, &mut mixed, &mut suffix_result)?;
+                record_suffix(
+                    &native_stock,
+                    &mut tokenization,
+                    &mut stock,
+                    &mut mixed,
+                    &mut suffix_result,
+                )?;
                 continue;
             }
             let mask = match stock.compute_mask() {
@@ -1531,6 +2050,7 @@ pub fn compile_direct_mask_map(
             };
             record_forced_successors(
                 &native_stock,
+                &mut tokenization,
                 &mut stock,
                 &mut mixed,
                 &mask,
@@ -1665,6 +2185,69 @@ mod tests {
     }
 
     #[test]
+    fn tokenization_cache_is_compilation_local_and_exact() {
+        let input = TopLevelGrammar::from_lark("start: \"ab\"".to_string());
+        let (_, _, native) =
+            matcher_pair(&input, byte_words(), &BytePermutation::identity(), false);
+        let expected = native.tokenize_bytes_marker(b"ab");
+        let mut cache = TokenizationCache::new();
+        assert_eq!(cache.tokenize_bytes_marker(&native, b"ab"), expected);
+        assert_eq!(cache.tokenize_bytes_marker(&native, b"ab"), expected);
+        assert_eq!((cache.hits, cache.misses, cache.values.len()), (1, 1, 1));
+        drop(cache);
+        let fresh = TokenizationCache::new();
+        assert_eq!((fresh.hits, fresh.misses, fresh.values.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn dense_choice_categories_match_legacy_ordered_selection() {
+        let input = TopLevelGrammar::from_lark("start: \"ab\"".to_string());
+        let mut words = byte_words();
+        words.extend([
+            b"ab".to_vec(),
+            b"abc".to_vec(),
+            b"abcd".to_vec(),
+            b"abcde".to_vec(),
+            Vec::new(),
+            b"a".to_vec(),
+        ]);
+        let (_, _, native) = matcher_pair(&input, words, &BytePermutation::identity(), false);
+        let metadata = build_choice_token_metadata(&native);
+        let categories = build_choice_token_categories(&native, &metadata);
+        let vocab_size = native.tok_trie().vocab_size();
+        let mut masks = Vec::new();
+        let mut all = native.tok_trie().alloc_token_set();
+        all.set_all(true);
+        masks.push(all);
+        let last = vocab_size as TokenId - 1;
+        for tokens in [
+            vec![31, 32, 33, last],
+            vec![b'a' as TokenId, last],
+            vec![last],
+        ] {
+            let mut mask = native.tok_trie().alloc_token_set();
+            for token in tokens {
+                mask.allow_token(token);
+            }
+            masks.push(mask);
+        }
+        for mask in masks {
+            let expected = legacy_large_structural_choices(&mask, &metadata);
+            let actual = dense_large_structural_choices(&mask, &categories)
+                .expect("supported category layout");
+            assert_eq!(actual, expected);
+        }
+        let mut refused = ChoiceTokenCategories {
+            cells: Vec::new(),
+            closer: None,
+        };
+        let mask = native.tok_trie().alloc_token_set();
+        assert!(dense_large_structural_choices(&mask, &refused).is_none());
+        refused.closer = Some(native.tok_trie().alloc_token_set());
+        assert!(dense_large_structural_choices(&mask, &refused).is_none());
+    }
+
+    #[test]
     fn lexeme_start_forcing_preserves_simultaneous_direct_events() {
         let input = TopLevelGrammar::from_lark(
             "start: \"\\n\"? \"\\n\" (<[100]> \"x\" | <[101]> \"y\")".to_string(),
@@ -1778,6 +2361,14 @@ mod tests {
             .to_string(),
         );
         let no_direct = TopLevelGrammar::from_lark("start: free\nfree: /a*/".to_string());
+        let json_gen = TopLevelGrammar::from_lark(
+            concat!(
+                "start: free %json {\"type\":\"object\",\"additionalProperties\":false}\n",
+                "free: /a*/"
+            )
+            .to_string(),
+        );
+        assert!(json_gen.grammars[0].json_schema.is_none());
         let permutation = BytePermutation::identity();
         let (mut native, _, native_env) = matcher_pair(&plain, words.clone(), &permutation, true);
         let initial = native.compute_mask().unwrap();
@@ -1826,7 +2417,7 @@ mod tests {
             }
         }
 
-        let (mut plain_native, _, _) = matcher_pair(&no_direct, words, &permutation, true);
+        let (mut plain_native, _, _) = matcher_pair(&no_direct, words.clone(), &permutation, true);
         let plain_initial = plain_native.compute_mask().unwrap();
         assert!(plain_initial.num_set() > 512);
         assert!(!plain_initial.is_allowed(900));
@@ -1834,6 +2425,14 @@ mod tests {
         assert!(plain_map.is_empty());
         assert_eq!(plain_stats.visited_states, 1);
         assert_eq!(plain_stats.clone_pairs, plain_initial.num_set() as u64);
+
+        // A Lark `%json` body has no top-level json_schema, but has_gen_grammar
+        // still enables the large-mask structural representative path.
+        let (mut json_native, _, _) = matcher_pair(&json_gen, words, &permutation, true);
+        assert!(json_native.compute_mask().unwrap().num_set() > 512);
+        assert!(json_native.parser_forced_bytes().unwrap().is_empty());
+        let (_, json_stats) = compile(&json_gen);
+        assert!(json_stats.visited_states > 0);
     }
 
     fn direct_literal_words() -> Vec<Vec<u8>> {

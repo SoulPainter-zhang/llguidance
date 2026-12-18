@@ -1,4 +1,11 @@
-use std::{fmt::Display, hint::black_box, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Display,
+    hint::black_box,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::{
     api::{GrammarInit, ParserLimits, StopReason},
@@ -6,7 +13,89 @@ use crate::{
     infoln, panic_utils, warn, CancellationHandle, Instant, Logger, ParserFactory,
 };
 use anyhow::{ensure, Result};
-use toktrie::{InferenceCapabilities, SimpleVob, TokEnv, TokenId, INVALID_TOKEN};
+use toktrie::{InferenceCapabilities, SimpleVob, TokEnv, TokTrie, TokenId, INVALID_TOKEN};
+
+const FORCED_BYTE_FILTER_CACHE_LIMIT: usize = 262_144;
+const FORCED_BYTE_FILTER_DENSE_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Compilation-local negative results for the lexer-only forced-byte probe.
+/// Never share this across grammars, token tries, or DFA generations. The set
+/// is never iterated, so hash randomization cannot affect artifacts.
+#[derive(Default)]
+pub(crate) struct ForcedByteFilterCache {
+    negative: HashSet<(u32, TokenId)>,
+    // Optional dense projections of the same false-only facts. `None` marks a
+    // sparse-only state after the independent dense byte budget is exhausted;
+    // the original bounded HashSet remains authoritative for every state.
+    negative_by_state: HashMap<u32, Option<SimpleVob>>,
+    dense_bytes: usize,
+    dense_states: usize,
+    dense_fallback_states: usize,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) overflow: u64,
+}
+
+impl ForcedByteFilterCache {
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> usize {
+        self.negative.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dense_states(&self) -> usize {
+        self.dense_states
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dense_fallback_states(&self) -> usize {
+        self.dense_fallback_states
+    }
+
+    fn insert_negative(
+        &mut self,
+        initial_state: u32,
+        token: TokenId,
+        vocab_size: usize,
+        allocate: impl FnOnce() -> SimpleVob,
+    ) {
+        if self.negative.len() >= FORCED_BYTE_FILTER_CACHE_LIMIT {
+            self.overflow += 1;
+            return;
+        }
+        if !self.negative.insert((initial_state, token)) {
+            return;
+        }
+        if !self.negative_by_state.contains_key(&initial_state) {
+            let allocation_bytes = (vocab_size + 1).div_ceil(32) * 4;
+            let projection =
+                if self.dense_bytes + allocation_bytes <= FORCED_BYTE_FILTER_DENSE_BYTE_LIMIT {
+                    let mask = allocate();
+                    debug_assert_eq!(mask.len(), vocab_size);
+                    self.dense_bytes += allocation_bytes;
+                    self.dense_states += 1;
+                    Some(mask)
+                } else {
+                    self.dense_fallback_states += 1;
+                    None
+                };
+            self.negative_by_state.insert(initial_state, projection);
+        }
+        if let Some(Some(projection)) = self.negative_by_state.get_mut(&initial_state) {
+            projection.allow_token(token);
+        }
+    }
+
+    fn filter_mask(&self, initial_state: u32, mask: &SimpleVob) -> Option<SimpleVob> {
+        let negative = self.negative_by_state.get(&initial_state)?.as_ref()?;
+        if negative.len() != mask.len() {
+            return None;
+        }
+        let mut candidates = mask.clone();
+        candidates.sub(negative);
+        Some(candidates)
+    }
+}
 
 /// Token-level parser that drives a single constrained-generation session.
 ///
@@ -913,6 +1002,94 @@ impl TokenParser {
         &self.grm_prefix[std::cmp::min(self.grm_prefix.len(), self.llm_bytes.len())..]
     }
 
+    /// Conservative one-sided probe used only by offline Scheme-3 collection.
+    /// TokenParser-only transitions and special/direct events always fall back
+    /// to the full matcher path. Ordinary bytes use the parser's lexer-only
+    /// necessary condition and never mutate token history or Earley rows.
+    pub fn token_may_expose_forced_bytes(&mut self, token: TokenId) -> bool {
+        self.token_may_expose_forced_bytes_inner(token, None)
+    }
+
+    /// Remove already-proven false candidates in word-sized mask operations.
+    /// Token-specific EOS/direct/special guards need no pre-pass here: those
+    /// tokens return before false insertion and therefore never have a bit in
+    /// the dense negative projection. Global fallback conditions disable the
+    /// batch path just as they bypass the per-token cache.
+    pub(crate) fn filter_forced_byte_candidates(
+        &self,
+        mask: &SimpleVob,
+        cache: &ForcedByteFilterCache,
+    ) -> Option<SimpleVob> {
+        if self.masked_forced_token.is_some()
+            || !self.pending_grm_prefix().is_empty()
+            || self.parser.grammar().lexer_spec().has_max_tokens
+        {
+            return None;
+        }
+        cache.filter_mask(self.parser.mask_state_key().0, mask)
+    }
+
+    pub(crate) fn token_may_expose_forced_bytes_cached(
+        &mut self,
+        token: TokenId,
+        cache: &mut ForcedByteFilterCache,
+    ) -> bool {
+        self.token_may_expose_forced_bytes_inner(token, Some(cache))
+    }
+
+    fn token_may_expose_forced_bytes_inner(
+        &mut self,
+        token: TokenId,
+        mut cache: Option<&mut ForcedByteFilterCache>,
+    ) -> bool {
+        if self.eos_tokens.contains(&token)
+            || self.masked_forced_token.is_some()
+            || !self.pending_grm_prefix().is_empty()
+        {
+            return true;
+        }
+        let tok_bytes = self.token_env.tok_trie().token(token);
+        if tok_bytes.is_empty() || tok_bytes[0] == TokTrie::SPECIAL_TOKEN_MARKER {
+            return true;
+        }
+        // max_tokens uses row/token/grammar-stack state, so only the purely
+        // lexer-local path is eligible for cross-parser-state memoization.
+        let cacheable = cache.is_some() && !self.parser.grammar().lexer_spec().has_max_tokens;
+        if cacheable
+            && self
+                .parser
+                .grammar()
+                .lexer_spec()
+                .contains_direct_token(token)
+        {
+            return true;
+        }
+        let key = cacheable.then(|| (self.parser.mask_state_key().0, token));
+        if cacheable {
+            let cache = cache.as_deref_mut().expect("cacheable cache");
+            if cache
+                .negative
+                .contains(key.as_ref().expect("cacheable key"))
+            {
+                cache.hits += 1;
+                return false;
+            }
+            cache.misses += 1;
+        }
+        let may_expose = self.parser.token_may_expose_forced_bytes(token, tok_bytes);
+        if cacheable && !may_expose {
+            let cache = cache.as_deref_mut().expect("cacheable cache");
+            let (initial_state, token) = key.expect("cacheable key");
+            cache.insert_negative(
+                initial_state,
+                token,
+                self.token_env.tok_trie().vocab_size(),
+                || self.token_env.tok_trie().alloc_token_set(),
+            );
+        }
+        may_expose
+    }
+
     fn has_ff_bytes(&self) -> bool {
         !self.pending_grm_prefix().is_empty() || !self.parser.currently_forced_bytes().is_empty()
     }
@@ -1290,5 +1467,99 @@ impl TokenParser {
 
     pub fn invalidate_bias_cache(&mut self) {
         self.parser.invalidate_bias_cache();
+    }
+}
+
+#[cfg(test)]
+mod forced_byte_filter_cache_tests {
+    use super::*;
+
+    fn token_set(vocab_size: usize, tokens: &[TokenId]) -> SimpleVob {
+        let mut mask = SimpleVob::alloc_with_capacity(vocab_size, vocab_size + 1);
+        for &token in tokens {
+            mask.allow_token(token);
+        }
+        mask
+    }
+
+    fn insert(cache: &mut ForcedByteFilterCache, state: u32, token: TokenId, vocab_size: usize) {
+        cache.insert_negative(state, token, vocab_size, || {
+            SimpleVob::alloc_with_capacity(vocab_size, vocab_size + 1)
+        });
+    }
+
+    fn entries(mask: &SimpleVob) -> Vec<usize> {
+        let mut result = Vec::new();
+        mask.iter_set_entries(|token| result.push(token));
+        result
+    }
+
+    #[test]
+    fn dense_negative_projection_preserves_unknown_and_positive_tokens() {
+        let vocab_size = 256;
+        let mask = token_set(vocab_size, &[1, 2, 3, 4, 5, 255]);
+        let mut cache = ForcedByteFilterCache::default();
+        assert!(cache.filter_mask(7, &mask).is_none());
+
+        insert(&mut cache, 7, 2, vocab_size);
+        insert(&mut cache, 7, 4, vocab_size);
+        insert(&mut cache, 7, 255, vocab_size);
+        insert(&mut cache, 8, 1, vocab_size);
+        insert(&mut cache, 7, 2, vocab_size);
+        assert_eq!(cache.entries(), 4);
+        assert_eq!(cache.dense_states(), 2);
+
+        let filtered = cache.filter_mask(7, &mask).expect("dense state");
+        assert_eq!(entries(&filtered), vec![1, 3, 5]);
+        let other = cache.filter_mask(8, &mask).expect("other dense state");
+        assert_eq!(entries(&other), vec![2, 3, 4, 5, 255]);
+
+        insert(&mut cache, 7, 1, vocab_size);
+        insert(&mut cache, 7, 3, vocab_size);
+        insert(&mut cache, 7, 5, vocab_size);
+        let empty = cache.filter_mask(7, &mask).expect("all excluded");
+        assert_eq!(empty.num_set(), 0);
+    }
+
+    #[test]
+    fn dense_projection_respects_word_and_vocab_boundaries() {
+        for vocab_size in [31, 32, 33] {
+            let last = vocab_size as TokenId - 1;
+            let mask = token_set(vocab_size, &[0, 1, last]);
+            let mut cache = ForcedByteFilterCache::default();
+            insert(&mut cache, 0, 1, vocab_size);
+            insert(&mut cache, 0, last, vocab_size);
+            let filtered = cache.filter_mask(0, &mask).expect("boundary mask");
+            assert_eq!(filtered.len(), vocab_size);
+            assert_eq!(entries(&filtered), vec![0]);
+        }
+    }
+
+    #[test]
+    fn dense_budget_refusal_keeps_sparse_cache_and_legacy_overflow() {
+        let vocab_size = 64;
+        let mask = token_set(vocab_size, &[1, 2]);
+        let mut cache = ForcedByteFilterCache::default();
+        insert(&mut cache, 1, 1, vocab_size);
+        cache.dense_bytes = FORCED_BYTE_FILTER_DENSE_BYTE_LIMIT;
+        insert(&mut cache, 2, 2, vocab_size);
+        assert_eq!(cache.dense_fallback_states(), 1);
+        assert_eq!(cache.overflow, 0);
+        assert!(cache.negative.contains(&(2, 2)));
+        assert!(cache.filter_mask(2, &mask).is_none());
+
+        cache.negative = (0..FORCED_BYTE_FILTER_CACHE_LIMIT - 1)
+            .map(|token| (0, token as TokenId))
+            .collect();
+        cache.dense_bytes = 0;
+        insert(&mut cache, 3, 0, FORCED_BYTE_FILTER_CACHE_LIMIT + 1);
+        insert(&mut cache, 3, 1, FORCED_BYTE_FILTER_CACHE_LIMIT + 1);
+        assert_eq!(cache.entries(), FORCED_BYTE_FILTER_CACHE_LIMIT);
+        assert_eq!(cache.overflow, 1);
+        let boundary_mask = token_set(FORCED_BYTE_FILTER_CACHE_LIMIT + 1, &[0, 1]);
+        let filtered = cache
+            .filter_mask(3, &boundary_mask)
+            .expect("last dense state");
+        assert_eq!(entries(&filtered), vec![1]);
     }
 }

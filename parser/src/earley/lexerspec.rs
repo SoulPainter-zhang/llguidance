@@ -34,6 +34,9 @@ pub struct LexerSpec {
     pub has_temperature: bool,
     pub grammar_warnings: Vec<(String, usize)>,
     byte_conjugated: bool,
+    /// Sorted, disjoint inclusive ranges over every declared direct-token event.
+    /// Internal runtime metadata only; prepared wire keeps the original lexemes.
+    direct_token_ranges: Vec<(TokenId, TokenId)>,
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
@@ -138,6 +141,31 @@ impl Debug for LexemeSpec {
 }
 
 impl LexerSpec {
+    fn direct_range_union(lexemes: &[LexemeSpec]) -> Vec<(TokenId, TokenId)> {
+        let mut ranges: Vec<(TokenId, TokenId)> = lexemes
+            .iter()
+            .flat_map(|lexeme| lexeme.token_ranges.iter())
+            .map(|range| (*range.start(), *range.end()))
+            .collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(TokenId, TokenId)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if let Some((_, last_end)) = merged.last_mut() {
+                if start <= last_end.saturating_add(1) {
+                    *last_end = (*last_end).max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        merged
+    }
+
+    /// Rebuild after the native special-literal lowering adds direct ranges.
+    pub(crate) fn rebuild_direct_token_ranges(&mut self) {
+        self.direct_token_ranges = Self::direct_range_union(&self.lexemes);
+    }
+
     pub fn new() -> Result<Self> {
         Ok(LexerSpec {
             lexemes: Vec::new(),
@@ -156,6 +184,7 @@ impl LexerSpec {
             has_temperature: false,
             grammar_warnings: Vec::new(),
             byte_conjugated: false,
+            direct_token_ranges: Vec::new(),
         })
     }
 
@@ -428,9 +457,18 @@ impl LexerSpec {
     }
 
     pub fn has_token_ranges(&self) -> bool {
-        self.lexemes
-            .iter()
-            .any(|lexeme| !lexeme.token_ranges.is_empty())
+        !self.direct_token_ranges.is_empty()
+    }
+
+    /// Conservative membership in the union of every declared direct range.
+    /// The merged ranges have monotonic ends, so partition_point is sufficient.
+    pub fn contains_direct_token(&self, token: TokenId) -> bool {
+        let index = self
+            .direct_token_ranges
+            .partition_point(|&(_, end)| end < token);
+        self.direct_token_ranges
+            .get(index)
+            .is_some_and(|&(start, end)| start <= token && token <= end)
     }
 
     pub fn token_range_lexemes(&self, possible: &LexemeSet) -> Vec<&LexemeSpec> {
@@ -582,7 +620,11 @@ impl LexerSpec {
                 .get_or_insert_with(Default::default)
                 .insert(idx, config);
         }
+        let has_direct_ranges = !spec.token_ranges.is_empty();
         self.lexemes.push(spec);
+        if has_direct_ranges {
+            self.rebuild_direct_token_ranges();
+        }
         Ok(idx)
     }
 
@@ -894,7 +936,7 @@ impl LexerSpec {
             grammar_warnings,
             ..
         } = wire;
-        let lexemes = lexemes
+        let lexemes: Vec<LexemeSpec> = lexemes
             .into_iter()
             .map(|lexeme| {
                 let idx = LexemeIdx(lexeme.idx);
@@ -933,8 +975,10 @@ impl LexerSpec {
         } else {
             Some(Box::new(ranges))
         };
+        let direct_token_ranges = Self::direct_range_union(&lexemes);
         Ok(Self {
             lexemes,
+            direct_token_ranges,
             int_ranges,
             regex_builder,
             no_forcing,

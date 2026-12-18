@@ -3387,6 +3387,103 @@ impl Parser {
         Some(event_bytes)
     }
 
+    /// Conservative lexer-only necessary condition for a token successor to
+    /// expose forced bytes. No parser stacks or token history are modified.
+    ///
+    /// Without a lexeme/special-token boundary the Earley rows cannot change.
+    /// If the final DFA state neither accepts lazily nor permits forcing,
+    /// ParserState::forced_byte() returns None before inspecting Earley rows.
+    /// Any uncertainty must be handled by the caller with the full matcher.
+    pub fn token_may_expose_forced_bytes(&mut self, tok_id: TokenId, tok_bytes: &[u8]) -> bool {
+        self.with_shared(|state| {
+            // Numeric direct handling flushes a pending lexeme before testing
+            // active ranges. Membership in the union of every declared range is
+            // therefore the conservative pre-flush test, including ordinary-
+            // looking direct IDs. Do not use only the currently active set.
+            if state.lexer_spec().contains_direct_token(tok_id) {
+                return true;
+            }
+            let mut lexer_state = state.lexer_state().lexer_state;
+            for &byte in tok_bytes {
+                match state.shared_box.lexer_mut().advance(
+                    lexer_state,
+                    byte,
+                    false,
+                    &state.cancellation,
+                ) {
+                    LexerResult::State(next, _) => lexer_state = next,
+                    LexerResult::Lexeme(_) | LexerResult::SpecialToken(_) => return true,
+                    LexerResult::Error => return true,
+                }
+            }
+            if state.lexer_spec().has_max_tokens {
+                // The all-State path enables apply_token's post-loop limiter.
+                // Reproduce only its trigger, without limiting or advancing the
+                // DFA. The current RowInfo/token_idx are the values the legacy
+                // path uses; apply_token_idx cannot increase token_idx_start.
+                let row_idx = state.num_rows() - 1;
+                let mut pop_classes = HashSet::default();
+                let mut stack_ptr = state.rows[row_idx].grammar_stack_ptr;
+                while stack_ptr.as_usize() > 0 {
+                    let grm_top = &state.scratch.grammar_stack[stack_ptr.as_usize()];
+                    if grm_top.token_horizon <= state.token_idx as u32 + 1 {
+                        pop_classes.insert(grm_top.grammar_id);
+                        stack_ptr = grm_top.back_ptr;
+                    } else {
+                        break;
+                    }
+                }
+                let info = &state.row_infos[row_idx];
+                let applied_idx0 = state.byte_to_token_idx.len();
+                let token_idx_start = if info.start_byte_idx >= applied_idx0 {
+                    state.token_idx
+                } else {
+                    info.token_idx_start.min(state.token_idx)
+                };
+                let info_tokens =
+                    std::cmp::max(0, state.token_idx as isize + 1 - token_idx_start as isize)
+                        as usize;
+                let possible = state.shared_box.lexer().possible_lexemes(lexer_state);
+                for lex in possible.iter() {
+                    let spec = state.lexer_spec().lexeme_spec(lex);
+                    if info_tokens >= spec.max_tokens() || pop_classes.contains(&spec.class()) {
+                        return true;
+                    }
+                }
+            }
+            if !state.shared_box.lexer().dfa.allows_forcing(lexer_state)
+                || lexer_state.has_lowest_match()
+            {
+                return false;
+            }
+            let quick_res = state.shared_box.lexer_mut().next_byte(lexer_state);
+            let NextByte::SomeBytes2([a, b]) = quick_res else {
+                return true;
+            };
+            if a == b {
+                return true;
+            }
+            // SomeBytes2's existing fast path accepts both bytes through the
+            // same Lexer::advance calls and then returns None for non-unique
+            // forcing. Acceptance needs no separate probe: an accepting parser
+            // also returns None. Any event/error leaves the result uncertain.
+            for byte in [a, b] {
+                if !matches!(
+                    state.shared_box.lexer_mut().advance(
+                        lexer_state,
+                        byte,
+                        false,
+                        &state.cancellation,
+                    ),
+                    LexerResult::State(_, _)
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
     pub fn currently_forced_bytes(&self) -> &[u8] {
         &self.state.bytes[self.state.byte_to_token_idx.len()..]
     }
