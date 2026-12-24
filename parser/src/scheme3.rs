@@ -1632,6 +1632,11 @@ pub fn compile_forced_token_map_with_stats(
             continue;
         }
         stats.visited_states += 1;
+        anyhow::ensure!(
+            stats.visited_states <= mixed_factory.limits().max_direct_tail_states as u64,
+            "forced suffix state cap reached ({})",
+            mixed_factory.limits().max_direct_tail_states
+        );
         record_suffix(
             &native,
             &mut tokenization,
@@ -2488,5 +2493,101 @@ mod tests {
             assert!(mixed_mask.is_allowed(901));
             assert!(mixed_mask.is_allowed(902));
         }
+    }
+
+    #[test]
+    fn required_structural_tag_rejects_trigger_free_and_malformed_documents() {
+        let required = TopLevelGrammar::from_lark(
+            concat!(
+                "start: tag_0 tag_end\n",
+                "tag_end: TAG_TEXT\n",
+                "TAG_TEXT: /(.|\\n)*/\n",
+                "tag_0_trig[lazy]: TAG_TEXT \"<result>\"\n",
+                "tag_0: tag_0_trig %json {\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"],\"additionalProperties\":false} \"</result>\""
+            )
+            .to_string(),
+        );
+        let optional = TopLevelGrammar::from_lark(
+            required.grammars[0]
+                .lark_grammar
+                .as_ref()
+                .unwrap()
+                .replacen("start: tag_0 tag_end", "start: (tag_0)* tag_end", 1),
+        );
+        for (document, required_valid, optional_valid) in [
+            ("<result>{\"value\":1}</result>", true, true),
+            ("prefix<result>{\"value\":1}</result>tail", true, true),
+            ("plain text", false, true),
+            ("<result>{\"other\":1}</result>", false, false),
+            ("<result>{\"value\":1}</bad>", false, false),
+        ] {
+            for (input, expected) in [(&required, required_valid), (&optional, optional_valid)] {
+                let (mut native, mut mixed, _) = matcher_pair(
+                    input,
+                    byte_words(),
+                    &BytePermutation::identity(),
+                    true,
+                );
+                let tokens = document
+                    .bytes()
+                    .map(|byte| byte as TokenId)
+                    .collect::<Vec<_>>();
+                for matcher in [&mut native, &mut mixed] {
+                    let accepted = matcher.validate_tokens(&tokens).unwrap();
+                    for &token in &tokens[..accepted] {
+                        matcher.consume_token(token).unwrap();
+                    }
+                    let valid = accepted == tokens.len() && matcher.is_accepting().unwrap();
+                    assert_eq!(valid, expected, "{document}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_json_free_text_respects_forced_collection_state_cap() {
+        let input = TopLevelGrammar::from_lark(
+            concat!(
+                "start: free \"<tool_call>\" %json {\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}}} \"</tool_call>\"\n",
+                "free: /a*/"
+            )
+            .to_string(),
+        );
+        let permutation = BytePermutation::identity();
+        let (_, _, native_env) =
+            matcher_pair(&input, direct_literal_words(), &permutation, true);
+        let mixed = conjugate_tok_trie(native_env.tok_trie(), &permutation);
+        let mixed_env: TokEnv = Arc::new(TestEnv { trie: mixed });
+        let mut mixed_factory = ParserFactory::new(
+            &mixed_env,
+            InferenceCapabilities::default(),
+            &SlicedBiasComputer::general_slices(),
+        )
+        .unwrap();
+        mixed_factory.quiet();
+        let limits = ParserLimits {
+            max_direct_tail_states: 8,
+            max_direct_tail_depth: 2,
+            ..ParserLimits::default()
+        };
+        *mixed_factory.limits_mut() = limits.clone();
+        let prepared = prepare_byte_conjugated_grammar(
+            input.clone(),
+            Some(native_env.clone()),
+            limits,
+            &permutation,
+        )
+        .unwrap();
+        let error = compile_forced_token_map_with_stats(
+            &input,
+            native_env,
+            &mixed_factory,
+            prepared,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("forced suffix state cap"),
+            "unexpected error: {error}"
+        );
     }
 }

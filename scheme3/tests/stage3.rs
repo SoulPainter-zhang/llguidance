@@ -2,12 +2,15 @@ use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use llguidance::{
-    api::{GrammarInit, TopLevelGrammar},
-    toktrie::{InferenceCapabilities, TokEnv, TokenId, TokenizerEnv},
-    Matcher, ParserFactory,
+    api::{GrammarInit, ParserLimits, TopLevelGrammar},
+    toktrie::{
+        InferenceCapabilities, TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv,
+    },
+    earley::SlicedBiasComputer, Matcher, ParserFactory,
 };
 use llguidance_scheme3::{
     canonical_payload_digest, permutation_commitment, BytePermutation, MixedArtifact,
+    PreparedMixedGrammar,
 };
 use serde_json::{json, Value};
 
@@ -256,4 +259,226 @@ fn terminal_eos_union_matrix_drives_masks_and_actual_consume() {
             assert!(!terminal.is_error(), "{name}: {eos}");
         }
     }
+}
+
+
+struct RawByteEnv {
+    trie: TokTrie,
+}
+
+impl TokenizerEnv for RawByteEnv {
+    fn tok_trie(&self) -> &TokTrie {
+        &self.trie
+    }
+
+    fn tokenize_bytes(&self, bytes: &[u8]) -> Vec<TokenId> {
+        self.trie.greedy_tokenize(bytes)
+    }
+
+    fn tokenize_bytes_marker(&self, bytes: &[u8]) -> (Vec<TokenId>, usize) {
+        (self.trie.greedy_tokenize(bytes), 0)
+    }
+
+    fn tokenize_is_canonical(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn choice_forced_suffix_distinguishes_ascii_and_cyrillic_after_g() {
+    const GREEN: TokenId = 261;
+    const REEN: TokenId = 264;
+    const ASCII_EN: TokenId = 265;
+    const CYRILLIC_EN: TokenId = 266;
+    const EOS: TokenId = 300;
+
+    let permutation =
+        BytePermutation::new(std::array::from_fn(|idx| 255 - idx as u8)).unwrap();
+    let mut envelope = toy_envelope();
+    let native_tokens = [
+        (256, b"ab".as_slice()),
+        (257, b"bc".as_slice()),
+        (258, b"abc".as_slice()),
+        (259, b"aa".as_slice()),
+        (260, b"aaaa".as_slice()),
+        (GREEN, b"green".as_slice()),
+        (262, b"red".as_slice()),
+        (263, b"blue".as_slice()),
+        (REEN, b"reen".as_slice()),
+        (ASCII_EN, b"en".as_slice()),
+        (CYRILLIC_EN, "ен".as_bytes()),
+    ];
+    let ordinary = envelope["payload"]["ordinary_vocab"].as_array_mut().unwrap();
+    for id in 0..=255usize {
+        ordinary[id][1] = Value::String(BASE64.encode(permutation.map_bytes(&[id as u8])));
+    }
+    for (id, bytes) in native_tokens {
+        let token = json!([id, BASE64.encode(permutation.map_bytes(bytes))]);
+        if id < ordinary.len() as TokenId {
+            ordinary[id as usize] = token;
+        } else {
+            ordinary.push(token);
+        }
+    }
+    envelope["payload"]["added_tokens"][0]["bytes"] =
+        Value::String(BASE64.encode(permutation.map_bytes(b"<eos>")));
+    envelope["payload"]["permutation_commitment"] =
+        Value::String(permutation_commitment(PROFILE, &permutation).unwrap());
+    rehash(&mut envelope);
+
+    let mut words = vec![Vec::new(); 301];
+    for id in 0..=255usize {
+        words[id] = vec![id as u8];
+    }
+    for (id, bytes) in native_tokens {
+        words[id as usize] = bytes.to_vec();
+    }
+    words[EOS as usize] = b"<eos>".to_vec();
+    let native_trie = TokTrie::from(&TokRxInfo::new(301, 256), &words)
+        .with_out_of_band_special_tokens(&[EOS])
+        .with_eos_tokens(&[EOS]);
+    let native: TokEnv = Arc::new(RawByteEnv { trie: native_trie });
+    let artifact = MixedArtifact::from_value(envelope).unwrap();
+    let compiler = artifact
+        .clone()
+        .into_env()
+        .unwrap()
+        .bind_native(native.clone(), &permutation)
+        .unwrap();
+    let input = TopLevelGrammar::from_lark(r#"start: "red" | "green" | "blue""#.to_string());
+    let prepared = compiler
+        .prepare_grammar(input.clone(), ParserLimits::default())
+        .unwrap();
+    let encoded = prepared.export_deployment_json().unwrap();
+    let service = artifact.into_env().unwrap();
+    let imported =
+        PreparedMixedGrammar::import_deployment_json(&encoded, service.binding()).unwrap();
+    let factory = service.create_deployed_parser_factory(&imported).unwrap();
+    let mut mixed = service
+        .create_deployed_matcher_from_factory(&imported, &factory)
+        .unwrap();
+
+    let mut native_factory = ParserFactory::new(
+        &native,
+        InferenceCapabilities::default(),
+        &SlicedBiasComputer::general_slices(),
+    )
+    .unwrap();
+    native_factory.quiet();
+    let mut stock = Matcher::new(native_factory.create_parser(input));
+
+    let native_mask = stock.compute_mask().unwrap();
+    let mixed_mask = mixed.compute_mask().unwrap();
+    for id in 0..=EOS {
+        assert_eq!(
+            native_mask.is_allowed(id),
+            mixed_mask.is_allowed(id),
+            "initial token {id}"
+        );
+    }
+    stock.consume_token(b'g' as TokenId).unwrap();
+    mixed.consume_token(b'g' as TokenId).unwrap();
+    let native_mask = stock.compute_mask().unwrap();
+    let mixed_mask = mixed.compute_mask().unwrap();
+    for id in 0..=EOS {
+        assert_eq!(
+            native_mask.is_allowed(id),
+            mixed_mask.is_allowed(id),
+            "after g token {id}"
+        );
+    }
+    assert!(!mixed_mask.is_allowed(CYRILLIC_EN));
+    assert!(!mixed_mask.is_allowed(ASCII_EN));
+    assert_eq!(mixed.validate_tokens(&[CYRILLIC_EN]).unwrap(), 0);
+    assert_eq!(mixed.validate_tokens(&[ASCII_EN]).unwrap(), 0);
+    stock.consume_token(REEN).unwrap();
+    mixed.consume_token(REEN).unwrap();
+    assert!(stock.is_accepting().unwrap());
+    assert!(mixed.is_accepting().unwrap());
+
+    let expected = (0..=EOS)
+        .map(|id| native_mask.is_allowed(id))
+        .collect::<Vec<_>>();
+    let mut concurrent = Vec::new();
+    for _ in 0..16 {
+        concurrent.push(
+            service
+                .create_deployed_matcher_from_factory(&imported, &factory)
+                .unwrap(),
+        );
+    }
+    std::thread::scope(|scope| {
+        for mut matcher in concurrent {
+            let expected = &expected;
+            scope.spawn(move || {
+                matcher.compute_mask().unwrap();
+                matcher.consume_token(b'g' as TokenId).unwrap();
+                for _ in 0..4 {
+                    let mask = matcher.compute_mask().unwrap();
+                    for (id, allowed) in expected.iter().enumerate() {
+                        assert_eq!(
+                            mask.is_allowed(id as TokenId),
+                            *allowed,
+                            "concurrent token {id}"
+                        );
+                    }
+                }
+                matcher.consume_token(REEN).unwrap();
+                assert!(matcher.is_accepting().unwrap());
+            });
+        }
+    });
+
+    let mut invalid = service
+        .create_deployed_matcher_from_factory(&imported, &factory)
+        .unwrap();
+    invalid.consume_token(b'g' as TokenId).unwrap();
+    invalid.compute_mask().unwrap();
+    assert!(invalid.consume_token(CYRILLIC_EN).is_err());
+}
+
+#[test]
+fn prepared_nested_json_free_text_respects_forced_collection_state_cap() {
+    let artifact = toy_artifact();
+    let mut words = (0..=255u32).map(|id| vec![id as u8]).collect::<Vec<_>>();
+    words.extend([
+        b"ab".to_vec(),
+        b"bc".to_vec(),
+        b"abc".to_vec(),
+        b"aa".to_vec(),
+        b"aaaa".to_vec(),
+    ]);
+    words.resize(300, Vec::new());
+    words.push(b"<eos>".to_vec());
+    let native_trie = TokTrie::from(&TokRxInfo::new(301, 256), &words)
+        .with_out_of_band_special_tokens(&[300])
+        .with_eos_tokens(&[300]);
+    let native: TokEnv = Arc::new(RawByteEnv { trie: native_trie });
+    let compiler = artifact
+        .into_env()
+        .unwrap()
+        .bind_native(native, &identity())
+        .unwrap();
+    let input = TopLevelGrammar::from_lark(
+        concat!(
+            "start: free \"<tool_call>\" %json {\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}}} \"</tool_call>\"\n",
+            "free: /a*/"
+        )
+        .to_string(),
+    );
+    let error = compiler
+        .prepare_grammar(
+            input,
+            ParserLimits {
+                max_direct_tail_states: 8,
+                max_direct_tail_depth: 2,
+                ..ParserLimits::default()
+            },
+        )
+        .err()
+        .expect("unbounded structural preparation unexpectedly succeeded");
+    assert!(
+        error.to_string().contains("forced suffix state cap"),
+        "unexpected error: {error}"
+    );
 }

@@ -366,7 +366,7 @@ pub struct ParserLimits {
     /// Default: true
     pub verbose_errors: bool,
 
-    /// Maximum paired states explored per direct token while collecting nested
+    /// Maximum paired states explored while collecting direct or nested
     /// forced-suffix tokenization. Default: 4096.
     pub max_direct_tail_states: usize,
 
