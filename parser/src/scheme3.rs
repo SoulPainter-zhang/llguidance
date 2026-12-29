@@ -331,9 +331,11 @@ impl ClosingTransitionStash {
     }
 }
 
-const MAX_TOKENIZATION_CACHE_ENTRIES: usize = 65_536;
-const MAX_SUFFIX_RECORD_ENTRIES: usize = 65_536;
-const MAX_SUFFIX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_TOKENIZATION_CACHE_ENTRIES: usize = 65_536;
+const MAX_CACHE_ENTRIES: usize = 2_097_152;
+const DEFAULT_SUFFIX_RECORD_ENTRIES: usize = 65_536;
+const DEFAULT_SUFFIX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SUFFIX_RECORD_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Hash, PartialEq, Eq)]
 struct SuffixRecordKey {
@@ -346,13 +348,29 @@ struct SuffixRecordKey {
 /// Only fully successful record_suffix calls enter this compilation-local set.
 /// Parser forcing still runs before lookup; this memoizes only pure map/value
 /// construction. No matcher, parser row, DFA result, or grammar state is stored.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SuffixRecordCache {
     values: std::collections::HashSet<SuffixRecordKey>,
     bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
     hits: u64,
     overflow: u64,
     disabled: bool,
+}
+
+impl Default for SuffixRecordCache {
+    fn default() -> Self {
+        Self {
+            values: std::collections::HashSet::new(),
+            bytes: 0,
+            max_entries: DEFAULT_SUFFIX_RECORD_ENTRIES,
+            max_bytes: DEFAULT_SUFFIX_RECORD_BYTES,
+            hits: 0,
+            overflow: 0,
+            disabled: false,
+        }
+    }
 }
 
 impl SuffixRecordCache {
@@ -367,8 +385,7 @@ impl SuffixRecordCache {
         let cost = std::mem::size_of::<SuffixRecordKey>()
             + key.native_bytes.len()
             + key.mixed_suffix.len();
-        if self.values.len() >= MAX_SUFFIX_RECORD_ENTRIES
-            || self.bytes.saturating_add(cost) > MAX_SUFFIX_RECORD_BYTES
+        if self.values.len() >= self.max_entries || self.bytes.saturating_add(cost) > self.max_bytes
         {
             self.values.clear();
             self.bytes = 0;
@@ -388,6 +405,8 @@ impl SuffixRecordCache {
 #[derive(Debug)]
 struct TokenizationCache {
     values: std::collections::HashMap<Vec<u8>, (Vec<TokenId>, usize)>,
+    max_entries: usize,
+    configured: bool,
     hits: u64,
     misses: u64,
     overflow: u64,
@@ -398,6 +417,8 @@ impl TokenizationCache {
     fn new() -> Self {
         Self {
             values: std::collections::HashMap::new(),
+            max_entries: DEFAULT_TOKENIZATION_CACHE_ENTRIES,
+            configured: false,
             hits: 0,
             misses: 0,
             overflow: 0,
@@ -405,14 +426,32 @@ impl TokenizationCache {
         }
     }
 
+    fn ensure_configured(&mut self, native: &TokEnv) {
+        if self.configured {
+            return;
+        }
+        let vocab_size = native.tok_trie().vocab_size();
+        let entries = vocab_size
+            .saturating_mul(4)
+            .clamp(DEFAULT_TOKENIZATION_CACHE_ENTRIES, MAX_CACHE_ENTRIES);
+        let suffix_bytes = vocab_size
+            .saturating_mul(256)
+            .clamp(DEFAULT_SUFFIX_RECORD_BYTES, MAX_SUFFIX_RECORD_BYTES);
+        self.max_entries = entries;
+        self.suffix_records.max_entries = entries;
+        self.suffix_records.max_bytes = suffix_bytes;
+        self.configured = true;
+    }
+
     fn tokenize_bytes_marker(&mut self, native: &TokEnv, bytes: &[u8]) -> (Vec<TokenId>, usize) {
+        self.ensure_configured(native);
         if let Some(value) = self.values.get(bytes).cloned() {
             self.hits += 1;
             return value;
         }
         self.misses += 1;
         let value = native.tokenize_bytes_marker(bytes);
-        if self.values.len() < MAX_TOKENIZATION_CACHE_ENTRIES {
+        if self.values.len() < self.max_entries {
             self.values.insert(bytes.to_vec(), value.clone());
         } else {
             self.overflow += 1;
@@ -456,6 +495,7 @@ fn record_suffix(
     mixed: &mut crate::Matcher,
     result: &mut ForcedSuffixMap,
 ) -> Result<()> {
+    tokenization.ensure_configured(native);
     // Deployed masks eagerly force bytes even when token-based fast-forward is
     // unavailable after the previous token. Mirror that before reading the
     // tokenization input; forced_tokenization_input alone is conditional on
@@ -2205,6 +2245,67 @@ mod tests {
     }
 
     #[test]
+    fn tokenization_cache_retains_a_large_vocabulary() {
+        const VOCAB_SIZE: usize = 70_000;
+        let words: Vec<Vec<u8>> = (0..VOCAB_SIZE as u32)
+            .map(|token| token.to_le_bytes().to_vec())
+            .collect();
+        let trie = TokTrie::from(&TokRxInfo::new(VOCAB_SIZE as u32, 256), &words);
+        let native: TokEnv = Arc::new(TestEnv { trie });
+        let inputs: Vec<Vec<u8>> = (0..VOCAB_SIZE as TokenId)
+            .map(|token| {
+                let mut bytes = native.tok_trie().decode_raw(&[token]);
+                bytes.push(b'"');
+                bytes
+            })
+            .collect();
+        let expected: Vec<_> = inputs
+            .iter()
+            .map(|bytes| native.tokenize_bytes_marker(bytes))
+            .collect();
+        let mut cache = TokenizationCache::new();
+        for (bytes, expected) in inputs.iter().zip(&expected) {
+            assert_eq!(&cache.tokenize_bytes_marker(&native, bytes), expected);
+        }
+        for (bytes, expected) in inputs.iter().zip(&expected) {
+            assert_eq!(&cache.tokenize_bytes_marker(&native, bytes), expected);
+        }
+        assert_eq!(cache.hits, VOCAB_SIZE as u64);
+        assert_eq!(cache.misses, VOCAB_SIZE as u64);
+        assert_eq!(cache.overflow, 0);
+    }
+
+    #[test]
+    fn suffix_record_cache_retains_large_vocab_histories() {
+        const VOCAB_SIZE: usize = 70_000;
+        let words: Vec<Vec<u8>> = (0..VOCAB_SIZE as u32)
+            .map(|token| token.to_le_bytes().to_vec())
+            .collect();
+        let trie = TokTrie::from(&TokRxInfo::new(VOCAB_SIZE as u32, 256), &words);
+        let native: TokEnv = Arc::new(TestEnv { trie });
+        let mut cache = TokenizationCache::new();
+        cache.tokenize_bytes_marker(&native, b"configure");
+        for token in 0..VOCAB_SIZE as TokenId {
+            cache.suffix_records.complete(SuffixRecordKey {
+                last: token,
+                native_bytes: token.to_le_bytes().to_vec(),
+                native_existing: 0,
+                mixed_suffix: b"\"".to_vec(),
+            });
+        }
+        for token in [0, VOCAB_SIZE as TokenId - 1] {
+            assert!(cache.suffix_records.contains(&SuffixRecordKey {
+                last: token,
+                native_bytes: token.to_le_bytes().to_vec(),
+                native_existing: 0,
+                mixed_suffix: b"\"".to_vec(),
+            }));
+        }
+        assert!(!cache.suffix_records.disabled);
+        assert_eq!(cache.suffix_records.overflow, 0);
+    }
+
+    #[test]
     fn dense_choice_categories_match_legacy_ordered_selection() {
         let input = TopLevelGrammar::from_lark("start: \"ab\"".to_string());
         let mut words = byte_words();
@@ -2522,12 +2623,8 @@ mod tests {
             ("<result>{\"value\":1}</bad>", false, false),
         ] {
             for (input, expected) in [(&required, required_valid), (&optional, optional_valid)] {
-                let (mut native, mut mixed, _) = matcher_pair(
-                    input,
-                    byte_words(),
-                    &BytePermutation::identity(),
-                    true,
-                );
+                let (mut native, mut mixed, _) =
+                    matcher_pair(input, byte_words(), &BytePermutation::identity(), true);
                 let tokens = document
                     .bytes()
                     .map(|byte| byte as TokenId)
@@ -2554,8 +2651,7 @@ mod tests {
             .to_string(),
         );
         let permutation = BytePermutation::identity();
-        let (_, _, native_env) =
-            matcher_pair(&input, direct_literal_words(), &permutation, true);
+        let (_, _, native_env) = matcher_pair(&input, direct_literal_words(), &permutation, true);
         let mixed = conjugate_tok_trie(native_env.tok_trie(), &permutation);
         let mixed_env: TokEnv = Arc::new(TestEnv { trie: mixed });
         let mut mixed_factory = ParserFactory::new(
@@ -2578,13 +2674,9 @@ mod tests {
             &permutation,
         )
         .unwrap();
-        let error = compile_forced_token_map_with_stats(
-            &input,
-            native_env,
-            &mixed_factory,
-            prepared,
-        )
-        .unwrap_err();
+        let error =
+            compile_forced_token_map_with_stats(&input, native_env, &mixed_factory, prepared)
+                .unwrap_err();
         assert!(
             error.to_string().contains("forced suffix state cap"),
             "unexpected error: {error}"
