@@ -3,10 +3,9 @@ use std::sync::Arc;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use llguidance::{
     api::{GrammarInit, ParserLimits, TopLevelGrammar},
-    toktrie::{
-        InferenceCapabilities, TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv,
-    },
-    earley::SlicedBiasComputer, Matcher, ParserFactory,
+    earley::SlicedBiasComputer,
+    toktrie::{InferenceCapabilities, TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv},
+    Matcher, ParserFactory,
 };
 use llguidance_scheme3::{
     canonical_payload_digest, permutation_commitment, BytePermutation, MixedArtifact,
@@ -261,7 +260,6 @@ fn terminal_eos_union_matrix_drives_masks_and_actual_consume() {
     }
 }
 
-
 struct RawByteEnv {
     trie: TokTrie,
 }
@@ -292,8 +290,7 @@ fn choice_forced_suffix_distinguishes_ascii_and_cyrillic_after_g() {
     const CYRILLIC_EN: TokenId = 266;
     const EOS: TokenId = 300;
 
-    let permutation =
-        BytePermutation::new(std::array::from_fn(|idx| 255 - idx as u8)).unwrap();
+    let permutation = BytePermutation::new(std::array::from_fn(|idx| 255 - idx as u8)).unwrap();
     let mut envelope = toy_envelope();
     let native_tokens = [
         (256, b"ab".as_slice()),
@@ -308,7 +305,9 @@ fn choice_forced_suffix_distinguishes_ascii_and_cyrillic_after_g() {
         (ASCII_EN, b"en".as_slice()),
         (CYRILLIC_EN, "ен".as_bytes()),
     ];
-    let ordinary = envelope["payload"]["ordinary_vocab"].as_array_mut().unwrap();
+    let ordinary = envelope["payload"]["ordinary_vocab"]
+        .as_array_mut()
+        .unwrap();
     for id in 0..=255usize {
         ordinary[id][1] = Value::String(BASE64.encode(permutation.map_bytes(&[id as u8])));
     }
