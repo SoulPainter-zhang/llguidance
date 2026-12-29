@@ -762,6 +762,17 @@ def prepare_scheme3_grammar(
     All JSON inputs are limited to 64 MiB; permutation must be a 256-byte bijection.
     """
 
+def prepare_scheme3_grammar_tiktoken(
+    grammar: Union[str, Dict[str, Any]],
+    native_spec_json: bytes,
+    tiktoken_model: bytes,
+    mixed_artifact: bytes,
+    permutation: bytes,
+    *,
+    limits: Optional[LLParserLimits] = None,
+) -> bytes:
+    """Compile with a directly loaded native TikToken tokenizer."""
+
 def regex_to_lark(regex: str, use_ascii: str = "d") -> str:
     r"""
     Make sure given regex can be used inside /.../ in Lark syntax.

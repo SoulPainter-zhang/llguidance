@@ -423,7 +423,7 @@ fn bounded_forced_suffix_regressions() {
     ];
     for (schema, document) in cases {
         assert_document(
-            &fixture,
+            fixture,
             &TopLevelGrammar::from_json_schema(schema),
             &document,
         );
