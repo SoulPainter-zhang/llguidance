@@ -74,7 +74,7 @@ fn run_profile(root: PathBuf) -> Result<()> {
         .is_err());
     let mut mutated: serde_json::Value = serde_json::from_slice(&artifact_bytes)?;
     mutated["payload"]["bpe_ignore_merges"] = serde_json::Value::Bool(false);
-    ensure!(MixedArtifact::from_json_slice(&serde_json::to_vec(&mut mutated)?).is_err());
+    ensure!(MixedArtifact::from_json_slice(&serde_json::to_vec(&mutated)?).is_err());
 
     let permutation =
         load_trusted_permutation(root.join("bundle/trusted/byte_permutation.json"), &artifact)?;

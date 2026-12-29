@@ -41,6 +41,12 @@ const CONTROL_ROLES: [&str; 5] = [
 ];
 const ADDED_FLAGS: [&str; 5] = ["special", "normalized", "single_word", "lstrip", "rstrip"];
 
+type ForcedLookupMisses = Arc<Mutex<BTreeSet<(TokenId, Vec<u8>)>>>;
+type NativeMaskMaps = (
+    llguidance::scheme3::ForcedSuffixMap,
+    BTreeMap<(TokenId, u32), Vec<TokenId>>,
+);
+
 /// Deployed-matcher EOS policy. The canonical direct oracle retains the full
 /// control-role union; the stock-HF adapter uses only tokenizer EOS IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,7 +142,7 @@ pub struct MixedTokenizerEnv {
     direct_mask: Option<BTreeMap<(TokenId, u32), Vec<TokenId>>>,
     /// Trusted-collector-only lookup evidence used to prove fixed-point
     /// convergence. It is always None in deployed matcher environments.
-    forced_lookup_misses: Option<Arc<Mutex<BTreeSet<(TokenId, Vec<u8>)>>>>,
+    forced_lookup_misses: Option<ForcedLookupMisses>,
     /// One bounded model-level slicer entry. A changed wire/special policy
     /// replaces the cached value; existing factories retain their own Arcs.
     /// Parser/forced/direct state is never stored here. Exact and relaxed
@@ -361,13 +367,7 @@ pub struct DirectStateOverride {
 }
 
 impl GuidanceNativeSemantics {
-    fn validate(
-        &self,
-        vocab_size: usize,
-    ) -> Result<(
-        llguidance::scheme3::ForcedSuffixMap,
-        BTreeMap<(TokenId, u32), Vec<TokenId>>,
-    )> {
+    fn validate(&self, vocab_size: usize) -> Result<NativeMaskMaps> {
         let unique = self.special_ids.iter().copied().collect::<BTreeSet<_>>();
         ensure!(
             unique.len() == self.special_ids.len(),

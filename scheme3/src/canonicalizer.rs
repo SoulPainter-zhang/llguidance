@@ -358,12 +358,12 @@ fn validate_bpe_model(native: &Value) -> Result<()> {
                 .get("continuing_subword_prefix")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                == ""
+                .is_empty()
             && model
                 .get("end_of_word_suffix")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                == ""
+                .is_empty()
             && !model
                 .get("fuse_unk")
                 .and_then(Value::as_bool)
@@ -381,15 +381,14 @@ fn validate_bpe_model(native: &Value) -> Result<()> {
     Ok(())
 }
 
-fn parse_components(
-    native: &Value,
-    permutation: &BytePermutation,
-) -> Result<(
+type ParsedComponents = (
     &'static str,
     NormalizerProgram,
     (RegexBuilderWire, Vec<u32>),
     Vec<SplitMode>,
-)> {
+);
+
+fn parse_components(native: &Value, permutation: &BytePermutation) -> Result<ParsedComponents> {
     let normalizer = native.get("normalizer").unwrap_or(&Value::Null);
     let pre_tokenizer = native
         .get("pre_tokenizer")
@@ -466,11 +465,10 @@ fn is_plain_bytelevel(value: &Value) -> bool {
         object.get("type").and_then(Value::as_str) == Some("ByteLevel")
             && object.get("add_prefix_space").and_then(Value::as_bool) == Some(false)
             && object.get("trim_offsets").and_then(Value::as_bool) == Some(false)
-            && object
+            && !object
                 .get("use_regex")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
-                == false
     })
 }
 

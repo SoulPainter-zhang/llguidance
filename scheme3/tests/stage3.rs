@@ -213,7 +213,8 @@ fn terminal_envelope(tokenizer_eos: &[u32], generation_eos: &[u32]) -> Value {
 
 #[test]
 fn terminal_eos_union_matrix_drives_masks_and_actual_consume() {
-    let cases: [(&str, &[u32], &[u32], &[u32]); 5] = [
+    type EosCase = (&'static str, &'static [u32], &'static [u32], &'static [u32]);
+    let cases: [EosCase; 5] = [
         ("same", &[300], &[300], &[300]),
         ("tokenizer-not-in-generation", &[300], &[299], &[300, 299]),
         ("empty-generation", &[300], &[], &[300]),
@@ -308,9 +309,11 @@ fn choice_forced_suffix_distinguishes_ascii_and_cyrillic_after_g() {
         (ASCII_EN, b"en".as_slice()),
         (CYRILLIC_EN, "ен".as_bytes()),
     ];
-    let ordinary = envelope["payload"]["ordinary_vocab"].as_array_mut().unwrap();
-    for id in 0..=255usize {
-        ordinary[id][1] = Value::String(BASE64.encode(permutation.map_bytes(&[id as u8])));
+    let ordinary = envelope["payload"]["ordinary_vocab"]
+        .as_array_mut()
+        .unwrap();
+    for (id, token) in ordinary.iter_mut().enumerate().take(256) {
+        token[1] = Value::String(BASE64.encode(permutation.map_bytes(&[id as u8])));
     }
     for (id, bytes) in native_tokens {
         let token = json!([id, BASE64.encode(permutation.map_bytes(bytes))]);
@@ -327,8 +330,8 @@ fn choice_forced_suffix_distinguishes_ascii_and_cyrillic_after_g() {
     rehash(&mut envelope);
 
     let mut words = vec![Vec::new(); 301];
-    for id in 0..=255usize {
-        words[id] = vec![id as u8];
+    for (id, word) in words.iter_mut().enumerate().take(256) {
+        *word = vec![id as u8];
     }
     for (id, bytes) in native_tokens {
         words[id as usize] = bytes.to_vec();

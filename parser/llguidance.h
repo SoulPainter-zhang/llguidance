@@ -133,6 +133,15 @@ typedef struct LlgParserLimits {
    * Default: true
    */
   bool verbose_errors;
+  /**
+   * Maximum paired states explored while collecting direct or nested
+   * forced-suffix tokenization. Default: 4096.
+   */
+  size_t max_direct_tail_states;
+  /**
+   * Maximum token depth of that bounded nested-tail exploration. Default: 16.
+   */
+  size_t max_direct_tail_depth;
 } LlgParserLimits;
 
 /**
@@ -410,6 +419,11 @@ typedef struct LlgTokenizerInitV2 {
 } LlgTokenizerInitV2;
 
 
+
+/**
+ * Short alias for the current wire-format identifier.
+ */
+#define PREPARED_GRAMMAR_FORMAT PREPARED_GRAMMAR_WIRE_FORMAT
 
 #ifdef __cplusplus
 extern "C" {
