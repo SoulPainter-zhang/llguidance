@@ -185,6 +185,59 @@ fn bytelevel_bpe_matches_native_ids_in_mixed_byte_domain() {
 }
 
 #[test]
+fn qwen36_split_matches_native_hf_token_ids() {
+    const PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+    for permutation in [identity(), reverse()] {
+        let mut native: Value = serde_json::from_slice(&native_tokenizer_json()).unwrap();
+        native["normalizer"] = json!({"type": "NFC"});
+        native["pre_tokenizer"] = json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": PATTERN},
+                    "behavior": "Isolated",
+                    "invert": false
+                },
+                native["pre_tokenizer"].clone()
+            ]
+        });
+        let native_json = serde_json::to_vec(&native).unwrap();
+        let artifact = MixedArtifact::from_value(toy_envelope(&native_json, &permutation)).unwrap();
+        let native = ByteTokenizer::from_json_bytes(&native_json)
+            .unwrap()
+            .into_tok_env(None)
+            .unwrap();
+        let canonicalizer =
+            MixedCanonicalizer::from_native_tokenizer_json(&native_json, &artifact, &permutation)
+                .unwrap();
+        let raw = canonicalizer.to_json().unwrap();
+        let canonicalizer = MixedCanonicalizer::from_json_slice(&raw, &artifact).unwrap();
+
+        for text in [
+            "hello world",
+            "I'm you're they'll we'd it's",
+            "é e\u{301} Å A\u{30a}",
+            "각 한글 \u{1100}\u{1161}\u{11a8}",
+            "a\u{301}\u{301}\u{300} blocked\u{5}\u{301}",
+            "{\"name\":\"value\",\"count\":12}",
+            "  spaces  \n\nnext\tline  x",
+        ] {
+            let native_bytes = text.as_bytes();
+            let mixed = permutation.map_bytes(native_bytes);
+            let actual = canonicalizer.tokenize_bytes_marker(&mixed).unwrap();
+            assert_eq!(
+                actual.token_ids,
+                native.tokenize_bytes(native_bytes),
+                "text: {text:?}"
+            );
+            assert_eq!(actual.num_fixed, 0);
+        }
+    }
+}
+
+#[test]
 fn canonicalizer_rejects_unsupported_components_and_bad_bindings() {
     let permutation = reverse();
     let (native_json, artifact, _) = fixture(&permutation);

@@ -37,6 +37,16 @@ const QWEN3_BRANCHES: [&str; 7] = [
     r"\s+",
     r"\s+",
 ];
+const QWEN3_36_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN3_36_BRANCHES: [&str; 7] = [
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
+    r"[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+",
+    r"\p{N}",
+    r" ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*",
+    r"\s*[\r\n]+",
+    r"\s+",
+    r"\s+",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalTokenization {
@@ -423,20 +433,26 @@ fn parse_components(native: &Value, permutation: &BytePermutation) -> Result<Par
         .ok_or_else(|| anyhow::anyhow!("Qwen3 canonicalizer requires Split pre-tokenizer"))?;
     ensure!(
         split.get("behavior").and_then(Value::as_str) == Some("Isolated")
-            && split.get("invert").and_then(Value::as_bool) == Some(false)
-            && split
-                .get("pattern")
-                .and_then(|pattern| pattern.get("Regex"))
-                .and_then(Value::as_str)
-                == Some(QWEN3_PATTERN),
+            && split.get("invert").and_then(Value::as_bool) == Some(false),
         "unsupported Qwen3 Split pattern or behavior"
     );
+    let pattern = split
+        .get("pattern")
+        .and_then(|pattern| pattern.get("Regex"))
+        .and_then(Value::as_str);
+    let branches = if pattern == Some(QWEN3_PATTERN) {
+        &QWEN3_BRANCHES
+    } else if pattern == Some(QWEN3_36_PATTERN) {
+        &QWEN3_36_BRANCHES
+    } else {
+        anyhow::bail!("unsupported Qwen3 Split pattern or behavior");
+    };
     ensure!(
         is_plain_bytelevel(&sequence[1]),
         "Qwen3 canonicalizer requires final plain ByteLevel"
     );
     let mut builder = RegexBuilder::new();
-    let roots = QWEN3_BRANCHES
+    let roots = branches
         .iter()
         .map(|pattern| builder.mk_regex(pattern))
         .collect::<Result<Vec<_>>>()?;

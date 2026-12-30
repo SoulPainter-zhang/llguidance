@@ -50,7 +50,7 @@ program {
 当前认证的程序：
 
 - `bytelevel-bpe-v1`：无 normalizer 的 plain HF ByteLevel BPE。
-- `qwen3-nfc-split-bytelevel-bpe-v1`：Qwen3 的 NFC、七分支 Split regex 和最终 plain ByteLevel。
+- `qwen3-nfc-split-bytelevel-bpe-v1`：Qwen3/Qwen3.6 的 NFC、七分支 Split regex 和最终 plain ByteLevel。Qwen3.6 变体在字母与符号分支额外覆盖 `\p{M}` 组合符，两种完整 pattern 分别严格匹配。
 
 Qwen3 regex 在原字节域构造后按可信 permutation 共轭。`\s+(?!\S)` 由版本化 `TrailingWhitespace` 模式执行，避免把 Unicode lookahead 直接施加到 mixed bytes。NFC 使用 mixed UTF-8 分解/组合表；部署程序不包含原 Unicode 字符串或置换表。
 
@@ -128,6 +128,7 @@ TikToken 继续使用 `trusted_tiktoken()`、`prepare_scheme3_grammar_tiktoken()
 已执行：
 
 - toy simple ByteLevel BPE：identity/reverse permutation 下 native/lazy token IDs 一致；
+- toy Qwen3.6 NFC + Split + ByteLevel：identity/reverse permutation 下，contraction、组合符、NFC、Hangul、JSON 和空白文本的 native/lazy 完整 token IDs 一致；
 - exact v2：无 native、无 forced map 部署成功，trusted/deployed 逐步 mask 和 fast-forward 一致；
 - direct/special 回归：`<[261]> "ab"` 保留 direct mask、不产生 forced map，special ID 与普通正文逐 token 回放并最终 accepting；
 - 真实 Qwen3 structural-tag：`` direct trigger 后接 JSON schema，direct map 为 1 条，回放 IDs 为 `[151644, 4913, 957, 788, 16, 92]`，与原生 HF 一致并最终 accepting；
