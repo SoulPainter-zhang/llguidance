@@ -1,4 +1,4 @@
-from typing import List, Optional, Sequence, Any
+from typing import Any, List, Optional, Sequence, cast
 from ._util import TokenId
 
 
@@ -30,7 +30,7 @@ class TokenizerWrapper:
             r = self._gtokenizer(s.encode("utf-8"))
         else:
             r = self._gtokenizer(s)
-        return r
+        return cast(List[TokenId], r)
 
     # required by LLTokenizer
     __call__ = _encode_string

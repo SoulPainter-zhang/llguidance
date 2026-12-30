@@ -1,16 +1,16 @@
 //! Python bindings for trusted Scheme-3 preparation and deployed import.
 //!
-//! The trusted entry point is the only Python API here that accepts a native
+//! Trusted entry points are the only Python APIs here that accept a native
 //! tokenizer or byte permutation. Deployed APIs receive only the public mixed
-//! artifact and prepared grammar envelope.
+//! artifact, optional model canonicalizer, and prepared grammar envelope.
 
 use std::sync::Arc;
 
 use anyhow::Result;
 use llguidance::{toktrie::TokEnv, Matcher, ParserFactory};
 use llguidance_scheme3::{
-    BytePermutation, MixedArtifact, MixedTokenizerEnv, PreparedMixedGrammar, Scheme3TerminalPolicy,
-    MAX_JSON_BYTES,
+    BytePermutation, MixedArtifact, MixedCanonicalizer, MixedTokenizerEnv, PreparedMixedGrammar,
+    Scheme3TerminalPolicy, MAX_JSON_BYTES,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 
@@ -42,7 +42,7 @@ fn import_deployed_env(mixed_artifact: &[u8]) -> Result<MixedTokenizerEnv> {
 }
 
 fn matcher_from_env(env: &MixedTokenizerEnv, prepared_grammar: &[u8]) -> Result<(Matcher, TokEnv)> {
-    let prepared = PreparedMixedGrammar::import_deployment_json(prepared_grammar, env.binding())?;
+    let prepared = PreparedMixedGrammar::import_for_env(prepared_grammar, env)?;
     let matcher = env.create_deployed_matcher(prepared)?;
     let tok_env: TokEnv = Arc::new(env.clone());
     Ok((matcher, tok_env))
@@ -67,7 +67,76 @@ pub(crate) fn import_deployed_matcher(
     matcher_from_env(&env, prepared_grammar)
 }
 
-/// A canonical-free deployed tokenizer environment reusable across requests.
+/// Immutable model-level mixed-domain canonicalizer. Trusted compilation is
+/// explicit; deployment import accepts only the canonicalizer and mixed artifact.
+#[pyclass(frozen, skip_from_py_object)]
+pub(crate) struct LLMixedCanonicalizer {
+    inner: MixedCanonicalizer,
+}
+
+#[pymethods]
+impl LLMixedCanonicalizer {
+    #[new]
+    fn py_new(
+        py: Python<'_>,
+        mixed_artifact: &Bound<'_, PyBytes>,
+        canonicalizer: &Bound<'_, PyBytes>,
+    ) -> PyResult<Self> {
+        let mixed_artifact = copy_bounded_json(mixed_artifact, "mixed artifact")?;
+        let canonicalizer = copy_bounded_json(canonicalizer, "mixed canonicalizer")?;
+        py.detach(move || {
+            let artifact = MixedArtifact::from_json_slice(&mixed_artifact)?;
+            Ok::<_, anyhow::Error>(Self {
+                inner: MixedCanonicalizer::from_json_slice(&canonicalizer, &artifact)?,
+            })
+        })
+        .map_err(val_error)
+    }
+
+    #[staticmethod]
+    fn trusted_native(
+        py: Python<'_>,
+        mixed_artifact: &Bound<'_, PyBytes>,
+        native_tokenizer_json: &Bound<'_, PyBytes>,
+        permutation: &Bound<'_, PyBytes>,
+    ) -> PyResult<Self> {
+        let mixed_artifact = copy_bounded_json(mixed_artifact, "mixed artifact")?;
+        let native_tokenizer_json = copy_bounded_json(native_tokenizer_json, "native tokenizer")?;
+        let permutation = parse_permutation(permutation.as_bytes()).map_err(val_error)?;
+        py.detach(move || {
+            let artifact = MixedArtifact::from_json_slice(&mixed_artifact)?;
+            Ok::<_, anyhow::Error>(Self {
+                inner: MixedCanonicalizer::from_native_tokenizer_json(
+                    &native_tokenizer_json,
+                    &artifact,
+                    &permutation,
+                )?,
+            })
+        })
+        .map_err(val_error)
+    }
+
+    fn to_json(&self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
+        let raw = self.inner.to_json().map_err(val_error)?;
+        Ok(PyBytes::new(py, &raw).into())
+    }
+
+    #[getter]
+    fn sha256(&self) -> &str {
+        self.inner.sha256()
+    }
+
+    fn tokenize_bytes_marker(&self, bytes: &Bound<'_, PyBytes>) -> PyResult<(Vec<u32>, usize)> {
+        let result = self
+            .inner
+            .tokenize_bytes_marker(bytes.as_bytes())
+            .map_err(val_error)?;
+        Ok((result.token_ids, result.num_fixed))
+    }
+}
+
+/// A deployed tokenizer environment reusable across requests. An optional
+/// model canonicalizer enables exact lazy tokenization without native assets.
 ///
 /// SHA-256 validates integrity and bindings, not artifact provenance. Deploy
 /// the mixed artifact and prepared grammars through a trusted channel.
@@ -89,10 +158,11 @@ pub(crate) struct LLScheme3RuntimeTemplate {
 #[pymethods]
 impl LLScheme3Env {
     #[new]
-    #[pyo3(signature = (mixed_artifact, *, terminal_policy="canonical"))]
+    #[pyo3(signature = (mixed_artifact, *, canonicalizer=None, terminal_policy="canonical"))]
     fn py_new(
         py: Python<'_>,
         mixed_artifact: &Bound<'_, PyBytes>,
+        canonicalizer: Option<&Bound<'_, PyBytes>>,
         terminal_policy: &str,
     ) -> PyResult<Self> {
         let terminal_policy = match terminal_policy {
@@ -101,10 +171,17 @@ impl LLScheme3Env {
             _ => return Err(PyValueError::new_err("unknown Scheme-3 terminal policy")),
         };
         let mixed_artifact = copy_bounded_json(mixed_artifact, "mixed artifact")?;
+        let canonicalizer = canonicalizer
+            .map(|raw| copy_bounded_json(raw, "mixed canonicalizer"))
+            .transpose()?;
         let env = py
             .detach(move || {
-                MixedArtifact::from_json_slice(&mixed_artifact)?
-                    .into_env_with_policy(terminal_policy)
+                let env = MixedArtifact::from_json_slice(&mixed_artifact)?
+                    .into_env_with_policy(terminal_policy)?;
+                match canonicalizer {
+                    Some(raw) => env.with_lazy_canonicalizer_json(&raw),
+                    None => Ok(env),
+                }
             })
             .map_err(val_error)?;
         Ok(Self { env })
@@ -112,12 +189,13 @@ impl LLScheme3Env {
 
     /// Explicit trusted-side native binding for canonical capture restoration.
     #[staticmethod]
-    #[pyo3(signature = (mixed_artifact, native_tokenizer_json, permutation, *, terminal_policy="canonical"))]
+    #[pyo3(signature = (mixed_artifact, native_tokenizer_json, permutation, *, canonicalizer=None, terminal_policy="canonical"))]
     fn trusted_native(
         py: Python<'_>,
         mixed_artifact: &Bound<'_, PyBytes>,
         native_tokenizer_json: &Bound<'_, PyBytes>,
         permutation: &Bound<'_, PyBytes>,
+        canonicalizer: Option<&Bound<'_, PyBytes>>,
         terminal_policy: &str,
     ) -> PyResult<Self> {
         let terminal_policy = match terminal_policy {
@@ -128,12 +206,18 @@ impl LLScheme3Env {
         let mixed_artifact = copy_bounded_json(mixed_artifact, "mixed artifact")?;
         let native_tokenizer_json = copy_bounded_json(native_tokenizer_json, "native tokenizer")?;
         let permutation = parse_permutation(permutation.as_bytes()).map_err(val_error)?;
+        let canonicalizer = canonicalizer
+            .map(|raw| copy_bounded_json(raw, "mixed canonicalizer"))
+            .transpose()?;
         let env = py
             .detach(move || {
                 let env = MixedArtifact::from_json_slice(&mixed_artifact)?
-                    .bind_native_tokenizer_json(&native_tokenizer_json, &permutation)?
-                    .with_terminal_policy(terminal_policy);
-                Ok::<_, anyhow::Error>(env)
+                    .bind_native_tokenizer_json(&native_tokenizer_json, &permutation)?;
+                let env = match canonicalizer {
+                    Some(raw) => env.with_lazy_canonicalizer_json(&raw)?,
+                    None => env,
+                };
+                Ok::<_, anyhow::Error>(env.with_terminal_policy(terminal_policy))
             })
             .map_err(val_error)?;
         Ok(Self { env })
@@ -190,6 +274,26 @@ impl LLScheme3Env {
         Ok(PyBytes::new(py, &raw).into())
     }
 
+    /// Prepare exact v2 with the model-level lazy canonicalizer installed.
+    #[pyo3(signature = (grammar, *, limits=None))]
+    fn prepare_lazy_grammar(
+        &self,
+        py: Python<'_>,
+        grammar: Bound<'_, PyAny>,
+        limits: Option<&LLParserLimits>,
+    ) -> PyResult<Py<PyBytes>> {
+        let (_, grammar) = extract_grammar(grammar).map_err(val_error)?;
+        let limits = LLParserLimits::from_option(limits);
+        let env = self.env.clone();
+        let raw = py
+            .detach(move || {
+                env.prepare_lazy_grammar(grammar, limits)?
+                    .export_deployment_json()
+            })
+            .map_err(val_error)?;
+        Ok(PyBytes::new(py, &raw).into())
+    }
+
     /// Explicit restricted relaxed-mask preparation; no exact LE7/LE8 maps.
     #[pyo3(signature = (grammar, *, limits=None))]
     fn prepare_relaxed_grammar(
@@ -221,10 +325,7 @@ impl LLScheme3Env {
         let build_env = env.clone();
         let (prepared, factory) = py
             .detach(move || {
-                let prepared = PreparedMixedGrammar::import_deployment_json(
-                    &prepared_grammar,
-                    build_env.binding(),
-                )?;
+                let prepared = PreparedMixedGrammar::import_for_env(&prepared_grammar, &build_env)?;
                 let factory = build_env.create_deployed_parser_factory(&prepared)?;
                 Ok::<_, anyhow::Error>((prepared, factory))
             })
@@ -248,10 +349,7 @@ impl LLScheme3Env {
         let build_env = env.clone();
         let (prepared, factory) = py
             .detach(move || {
-                let prepared = PreparedMixedGrammar::import_deployment_json(
-                    &prepared_grammar,
-                    build_env.binding(),
-                )?;
+                let prepared = PreparedMixedGrammar::import_for_env(&prepared_grammar, &build_env)?;
                 let factory = build_env.create_relaxed_parser_factory(&prepared)?;
                 Ok::<_, anyhow::Error>((prepared, factory))
             })
@@ -292,7 +390,7 @@ impl LLScheme3Env {
         Ok(LLMatcher::from_parts(inner, tok_env))
     }
 
-    /// Deployed mixed tokenization is intentionally non-canonical.
+    /// Whether trusted native or deployed lazy canonical tokenization is active.
     #[getter]
     fn is_canonical(&self) -> bool {
         self.env.is_canonical()
@@ -352,6 +450,36 @@ fn prepare_scheme3_grammar(
     Ok(PyBytes::new(py, &raw).into())
 }
 
+/// Compile exact v2 using a previously exported model-level canonicalizer.
+#[pyfunction]
+#[pyo3(signature = (grammar, native_tokenizer_json, mixed_artifact, permutation, canonicalizer, *, limits=None))]
+fn prepare_scheme3_grammar_lazy(
+    py: Python<'_>,
+    grammar: Bound<'_, PyAny>,
+    native_tokenizer_json: &Bound<'_, PyBytes>,
+    mixed_artifact: &Bound<'_, PyBytes>,
+    permutation: &Bound<'_, PyBytes>,
+    canonicalizer: &Bound<'_, PyBytes>,
+    limits: Option<&LLParserLimits>,
+) -> PyResult<Py<PyBytes>> {
+    let (_, grammar) = extract_grammar(grammar).map_err(val_error)?;
+    let native_tokenizer_json = copy_bounded_json(native_tokenizer_json, "native tokenizer")?;
+    let mixed_artifact = copy_bounded_json(mixed_artifact, "mixed artifact")?;
+    let canonicalizer = copy_bounded_json(canonicalizer, "mixed canonicalizer")?;
+    let permutation = parse_permutation(permutation.as_bytes()).map_err(val_error)?;
+    let limits = LLParserLimits::from_option(limits);
+    let raw = py
+        .detach(move || {
+            MixedArtifact::from_json_slice(&mixed_artifact)?
+                .bind_native_tokenizer_json(&native_tokenizer_json, &permutation)?
+                .with_lazy_canonicalizer_json(&canonicalizer)?
+                .prepare_lazy_grammar(grammar, limits)?
+                .export_deployment_json()
+        })
+        .map_err(val_error)?;
+    Ok(PyBytes::new(py, &raw).into())
+}
+
 /// Compile with Kimi's directly loaded native TikToken tokenizer.
 #[pyfunction]
 #[pyo3(signature = (grammar, native_spec_json, tiktoken_model, mixed_artifact, permutation, *, limits=None))]
@@ -382,9 +510,11 @@ fn prepare_scheme3_grammar_tiktoken(
 }
 
 pub(crate) fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<LLMixedCanonicalizer>()?;
     m.add_class::<LLScheme3Env>()?;
     m.add_class::<LLScheme3RuntimeTemplate>()?;
     m.add_function(wrap_pyfunction!(prepare_scheme3_grammar, m)?)?;
+    m.add_function(wrap_pyfunction!(prepare_scheme3_grammar_lazy, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_scheme3_grammar_tiktoken, m)?)?;
     Ok(())
 }

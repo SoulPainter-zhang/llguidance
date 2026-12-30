@@ -96,21 +96,20 @@ impl LLExecutor {
 
         use rayon::prelude::*;
 
-        return py
-            .detach(|| {
-                self.pool.install(|| {
-                    mut_refs2
-                        .into_par_iter()
-                        .map(|(interp, idx)| {
-                            interp.unsafe_compute_mask_ptr_inner(
-                                trg_ptr + idx * one_mask_bytes,
-                                one_mask_bytes,
-                            )
-                        })
-                        .collect::<PyResult<Vec<_>>>()
-                })
+        py.detach(|| {
+            self.pool.install(|| {
+                mut_refs2
+                    .into_par_iter()
+                    .map(|(interp, idx)| {
+                        interp.unsafe_compute_mask_ptr_inner(
+                            trg_ptr + idx * one_mask_bytes,
+                            one_mask_bytes,
+                        )
+                    })
+                    .collect::<PyResult<Vec<_>>>()
             })
-            .map(|_| ());
+        })
+        .map(|_| ())
     }
 
     fn unsafe_compute_mask_ptr_with_draft_token(
@@ -163,22 +162,21 @@ impl LLExecutor {
 
         use rayon::prelude::*;
 
-        return py
-            .detach(|| {
-                self.pool.install(|| {
-                    mut_refs2
-                        .into_par_iter()
-                        .map(|(interp, idx, draft_tokens)| {
-                            interp.unsafe_compute_mask_ptr_inner_with_draft_tokens(
-                                trg_ptr + idx * one_mask_bytes,
-                                one_mask_bytes,
-                                draft_tokens,
-                            )
-                        })
-                        .collect::<PyResult<Vec<_>>>()
-                })
+        py.detach(|| {
+            self.pool.install(|| {
+                mut_refs2
+                    .into_par_iter()
+                    .map(|(interp, idx, draft_tokens)| {
+                        interp.unsafe_compute_mask_ptr_inner_with_draft_tokens(
+                            trg_ptr + idx * one_mask_bytes,
+                            one_mask_bytes,
+                            draft_tokens,
+                        )
+                    })
+                    .collect::<PyResult<Vec<_>>>()
             })
-            .map(|_| ());
+        })
+        .map(|_| ())
     }
 
     fn consume_token_par(

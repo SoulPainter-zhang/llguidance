@@ -1078,7 +1078,7 @@ impl TokenParser {
         }
         let may_expose = self.parser.token_may_expose_forced_bytes(token, tok_bytes);
         if cacheable && !may_expose {
-            let cache = cache.as_deref_mut().expect("cacheable cache");
+            let cache = cache.expect("cacheable cache");
             let (initial_state, token) = key.expect("cacheable key");
             cache.insert_negative(
                 initial_state,

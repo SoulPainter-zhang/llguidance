@@ -21,11 +21,14 @@ use serde_json::Value;
 use toktrie_hf_tokenizers::{ByteTokenizer, ByteTokenizerEnv};
 use toktrie_tiktoken::TikTokenBPE;
 
-use crate::json::{
-    canonical_digest, parse_json_slice, read_json, require_array, require_digest, require_keys,
-    require_u32,
+use crate::{
+    canonicalizer::MixedCanonicalizer,
+    json::{
+        canonical_digest, parse_json_slice, read_json, require_array, require_digest, require_keys,
+        require_u32,
+    },
+    sha256::sha256_hex,
 };
-use crate::sha256::sha256_hex;
 
 const ARTIFACT_FORMAT: &str = "mixed-byte-bpe-v1";
 const INPUT_CONTRACT: &str = "canonical-presegmented-bytes-v1";
@@ -37,6 +40,12 @@ const CONTROL_ROLES: [&str; 5] = [
     "generation_pad",
 ];
 const ADDED_FLAGS: [&str; 5] = ["special", "normalized", "single_word", "lstrip", "rstrip"];
+
+type ForcedLookupMisses = Arc<Mutex<BTreeSet<(TokenId, Vec<u8>)>>>;
+type NativeMaskMaps = (
+    llguidance::scheme3::ForcedSuffixMap,
+    BTreeMap<(TokenId, u32), Vec<TokenId>>,
+);
 
 /// Deployed-matcher EOS policy. The canonical direct oracle retains the full
 /// control-role union; the stock-HF adapter uses only tokenizer EOS IDs.
@@ -126,13 +135,14 @@ pub struct MixedTokenizerEnv {
     artifact: MixedArtifact,
     trie: Arc<TokTrie>,
     canonical: Option<Arc<CanonicalNative>>,
+    lazy_canonicalizer: Option<Arc<MixedCanonicalizer>>,
     terminal_policy: Scheme3TerminalPolicy,
     forced_suffix: Option<llguidance::scheme3::ForcedSuffixMap>,
     suffix_fail_closed: bool,
     direct_mask: Option<BTreeMap<(TokenId, u32), Vec<TokenId>>>,
     /// Trusted-collector-only lookup evidence used to prove fixed-point
     /// convergence. It is always None in deployed matcher environments.
-    forced_lookup_misses: Option<Arc<Mutex<BTreeSet<(TokenId, Vec<u8>)>>>>,
+    forced_lookup_misses: Option<ForcedLookupMisses>,
     /// One bounded model-level slicer entry. A changed wire/special policy
     /// replaces the cached value; existing factories retain their own Arcs.
     /// Parser/forced/direct state is never stored here. Exact and relaxed
@@ -150,6 +160,7 @@ pub(crate) enum PreparedGrammarSemantics {
 pub struct PreparedMixedGrammar {
     pub(crate) semantics: PreparedGrammarSemantics,
     pub(crate) binding: ArtifactBinding,
+    pub(crate) canonicalizer_sha256: Option<String>,
     pub(crate) grammar: GrammarInit,
     pub(crate) limits: ParserLimits,
     pub(crate) guidance: GuidanceNativeSemantics,
@@ -318,13 +329,22 @@ mod forced_state_map_wire {
 #[serde(deny_unknown_fields)]
 pub struct GuidanceNativeSemantics {
     pub special_ids: Vec<TokenId>,
-    #[serde(with = "forced_state_map_wire")]
+    #[serde(
+        default,
+        with = "forced_state_map_wire",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub forced_state_map: Vec<ForcedStateOverride>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_state_map: Vec<DirectStateOverride>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub collector_visited_states: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub collector_clone_pairs: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -347,13 +367,7 @@ pub struct DirectStateOverride {
 }
 
 impl GuidanceNativeSemantics {
-    fn validate(
-        &self,
-        vocab_size: usize,
-    ) -> Result<(
-        llguidance::scheme3::ForcedSuffixMap,
-        BTreeMap<(TokenId, u32), Vec<TokenId>>,
-    )> {
+    fn validate(&self, vocab_size: usize) -> Result<NativeMaskMaps> {
         let unique = self.special_ids.iter().copied().collect::<BTreeSet<_>>();
         ensure!(
             unique.len() == self.special_ids.len(),
@@ -845,6 +859,23 @@ impl MixedArtifact {
         &self.inner.binding
     }
 
+    pub(crate) fn native_tokenizer_source_name(&self) -> &'static str {
+        if self
+            .inner
+            .source
+            .files_sha256
+            .contains_key("effective_tokenizer.json")
+        {
+            "effective_tokenizer.json"
+        } else {
+            "tokenizer.json"
+        }
+    }
+
+    pub(crate) fn mixed_trie(&self) -> Result<Arc<TokTrie>> {
+        Ok(self.clone().into_env()?.trie)
+    }
+
     pub fn model_vocab_size(&self) -> u32 {
         self.inner.model_vocab_size
     }
@@ -1151,6 +1182,14 @@ impl MixedArtifact {
         self.into_env_with_policy(Scheme3TerminalPolicy::CanonicalUnion)
     }
 
+    pub fn into_env_with_canonicalizer_json(
+        self,
+        canonicalizer_json: &[u8],
+    ) -> Result<MixedTokenizerEnv> {
+        let canonicalizer = MixedCanonicalizer::from_json_slice(canonicalizer_json, &self)?;
+        self.into_env()?.with_lazy_canonicalizer(canonicalizer)
+    }
+
     pub fn into_env_with_policy(
         self,
         terminal_policy: Scheme3TerminalPolicy,
@@ -1188,6 +1227,7 @@ impl MixedArtifact {
             artifact: self,
             trie: Arc::new(trie),
             canonical: None,
+            lazy_canonicalizer: None,
             terminal_policy,
             forced_suffix: None,
             suffix_fail_closed: false,
@@ -1211,13 +1251,53 @@ impl MixedTokenizerEnv {
         self.artifact.binding()
     }
 
+    pub fn with_lazy_canonicalizer_json(self, raw: &[u8]) -> Result<Self> {
+        let canonicalizer = MixedCanonicalizer::from_json_slice(raw, &self.artifact)?;
+        self.with_lazy_canonicalizer(canonicalizer)
+    }
+
+    pub fn with_lazy_canonicalizer(mut self, canonicalizer: MixedCanonicalizer) -> Result<Self> {
+        ensure!(
+            canonicalizer.binding() == self.binding(),
+            "mixed canonicalizer/tokenizer binding mismatch"
+        );
+        let canonicalizer = Arc::new(canonicalizer);
+        if let Some(canonical) = self.canonical.take() {
+            let probe = canonical
+                .probe
+                .as_ref()
+                .clone()
+                .with_lazy_canonicalizer_arc(canonicalizer.clone());
+            self.canonical = Some(Arc::new(CanonicalNative {
+                env: canonical.env.clone(),
+                permutation: canonical.permutation.clone(),
+                guidance_trie: canonical.guidance_trie.clone(),
+                guidance_env: canonical.guidance_env.clone(),
+                guidance_special_ids: canonical.guidance_special_ids.clone(),
+                probe: Arc::new(probe),
+                general_slicer: canonical.general_slicer.clone(),
+            }));
+        }
+        self.lazy_canonicalizer = Some(canonicalizer);
+        Ok(self)
+    }
+
+    fn with_lazy_canonicalizer_arc(mut self, canonicalizer: Arc<MixedCanonicalizer>) -> Self {
+        self.lazy_canonicalizer = Some(canonicalizer);
+        self
+    }
+
+    pub fn canonicalizer_sha256(&self) -> Option<&str> {
+        self.lazy_canonicalizer.as_ref().map(|value| value.sha256())
+    }
+
     pub fn with_terminal_policy(mut self, policy: Scheme3TerminalPolicy) -> Self {
         self.terminal_policy = policy;
         self
     }
 
     pub fn is_canonical(&self) -> bool {
-        self.canonical.is_some()
+        self.canonical.is_some() || self.lazy_canonicalizer.is_some()
     }
 
     pub fn bind_native(&self, native: TokEnv, permutation: &BytePermutation) -> Result<Self> {
@@ -1312,6 +1392,7 @@ impl MixedTokenizerEnv {
         let mut probe = PreparedMixedGrammar {
             semantics: PreparedGrammarSemantics::Exact,
             binding: self.binding().clone(),
+            canonicalizer_sha256: None,
             limits: limits.clone(),
             guidance: GuidanceNativeSemantics {
                 special_ids: canonical.guidance_special_ids.clone(),
@@ -1454,6 +1535,102 @@ impl MixedTokenizerEnv {
         Ok(probe)
     }
 
+    /// Prepare an exact v2 grammar whose deployed matcher canonicalizes lazily.
+    /// No request-wide forced-suffix enumeration or fixed-point replay is run.
+    pub fn prepare_lazy_grammar(
+        &self,
+        input: TopLevelGrammar,
+        limits: ParserLimits,
+    ) -> Result<PreparedMixedGrammar> {
+        let canonical = self
+            .canonical
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("bind native canonicalizer before preparing grammar"))?;
+        let canonicalizer_sha256 = self
+            .canonicalizer_sha256()
+            .ok_or_else(|| {
+                anyhow::anyhow!("bind lazy canonicalizer before preparing exact v2 grammar")
+            })?
+            .to_string();
+        ensure!(
+            canonical.probe.lazy_canonicalizer.is_some(),
+            "trusted probe and deployed canonicalizer differ"
+        );
+        let general_slicer = Self::trusted_general_slicer(canonical)?;
+        let grammar = prepare_byte_conjugated_grammar_with_shared_slicer(
+            input.clone(),
+            Some(canonical.env.clone()),
+            limits.clone(),
+            &canonical.permutation,
+            Some(general_slicer),
+        )?;
+        let mut probe = PreparedMixedGrammar {
+            semantics: PreparedGrammarSemantics::Exact,
+            binding: self.binding().clone(),
+            canonicalizer_sha256: Some(canonicalizer_sha256),
+            limits: limits.clone(),
+            guidance: GuidanceNativeSemantics {
+                special_ids: canonical.guidance_special_ids.clone(),
+                forced_state_map: Vec::new(),
+                direct_state_map: Vec::new(),
+                collector_visited_states: 0,
+                collector_clone_pairs: 0,
+            },
+            grammar: grammar.clone(),
+        };
+        let deployed = canonical.probe.as_ref();
+        let factory = deployed.parser_factory(&probe, InferenceCapabilities::default())?;
+        let (direct, _) = llguidance::scheme3::compile_direct_mask_map(
+            &input,
+            canonical.env.clone(),
+            canonical.guidance_env.clone(),
+            &factory,
+            grammar.clone(),
+            &limits,
+            false,
+        )?;
+        probe.guidance.direct_state_map = direct
+            .into_iter()
+            .map(
+                |((direct_token_id, forced_lexeme_idx), allowed_token_ids)| DirectStateOverride {
+                    direct_token_id,
+                    forced_lexeme_idx,
+                    allowed_token_ids,
+                },
+            )
+            .collect();
+        let factory =
+            deployed.parser_factory_mode(&probe, InferenceCapabilities::default(), true)?;
+        let (direct_check, direct_forced) = llguidance::scheme3::compile_direct_mask_map(
+            &input,
+            canonical.env.clone(),
+            canonical.guidance_env.clone(),
+            &factory,
+            grammar,
+            &limits,
+            true,
+        )?;
+        let direct_check: Vec<_> = direct_check
+            .into_iter()
+            .map(
+                |((direct_token_id, forced_lexeme_idx), allowed_token_ids)| DirectStateOverride {
+                    direct_token_id,
+                    forced_lexeme_idx,
+                    allowed_token_ids,
+                },
+            )
+            .collect();
+        ensure!(
+            direct_check == probe.guidance.direct_state_map,
+            "direct mask changed after installing overrides"
+        );
+        ensure!(
+            direct_forced.is_empty(),
+            "lazy canonicalizer unexpectedly required forced suffix overrides"
+        );
+        Ok(probe)
+    }
+
     /// Restricted relaxed-mask prototype. This never uses the exact LE7/LE8
     /// native-token overrides. The versioned relaxed envelope and explicit
     /// relaxed matcher APIs prevent accidental exact/relaxed interchange.
@@ -1488,6 +1665,7 @@ impl MixedTokenizerEnv {
         Ok(PreparedMixedGrammar {
             semantics: PreparedGrammarSemantics::RelaxedMixedTokenV1,
             binding: self.binding().clone(),
+            canonicalizer_sha256: None,
             limits,
             guidance: GuidanceNativeSemantics {
                 special_ids: canonical.guidance_special_ids.clone(),
@@ -1514,6 +1692,12 @@ impl MixedTokenizerEnv {
         capabilities: InferenceCapabilities,
         suffix_fail_closed: bool,
     ) -> Result<ParserFactory> {
+        if let Some(expected) = &prepared.canonicalizer_sha256 {
+            ensure!(
+                self.canonicalizer_sha256() == Some(expected.as_str()),
+                "prepared grammar/canonicalizer binding mismatch"
+            );
+        }
         let (forced_suffix, direct_mask) = prepared.guidance.validate(self.trie.vocab_size())?;
         let GrammarInit::Prepared(internal) = &prepared.grammar else {
             anyhow::bail!("Scheme-3 requires a prepared internal grammar")
@@ -1699,6 +1883,11 @@ impl TokenizerEnv for MixedTokenizerEnv {
             canonical
                 .env
                 .tokenize_bytes(&canonical.permutation.unmap_bytes(bytes))
+        } else if let Some(canonicalizer) = &self.lazy_canonicalizer {
+            canonicalizer
+                .tokenize_bytes_marker(bytes)
+                .expect("validated lazy canonicalizer failed during tokenization")
+                .token_ids
         } else {
             self.artifact.encode_segment(bytes)
         }
@@ -1713,7 +1902,7 @@ impl TokenizerEnv for MixedTokenizerEnv {
     }
 
     fn tokenize_is_canonical(&self) -> bool {
-        self.canonical.is_some()
+        self.is_canonical()
     }
 
     fn missing_forced_suffix_is_error(&self) -> bool {

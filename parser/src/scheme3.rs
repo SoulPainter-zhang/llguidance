@@ -292,6 +292,7 @@ pub fn prepare_byte_conjugated_grammar_with_shared_slicer(
 }
 
 pub type ForcedSuffixMap = BTreeMap<(TokenId, Vec<u8>), (Vec<TokenId>, usize, Vec<TokenId>, usize)>;
+type DirectMaskMaps = (BTreeMap<(TokenId, u32), Vec<TokenId>>, ForcedSuffixMap);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ForcedCollectionStats {
@@ -499,8 +500,8 @@ fn record_suffix(
     let native_suffix = &native_ordinary[native_ordinary.len() - ordinary_suffix_len..];
     let mut native_transport = native_bytes[..native_existing].to_vec();
     native_transport.extend_from_slice(native_suffix);
-    let (full, full_fixed) = tokenization.tokenize_bytes_marker(&native, &native_transport);
-    let (suffix, suffix_fixed) = tokenization.tokenize_bytes_marker(&native, native_suffix);
+    let (full, full_fixed) = tokenization.tokenize_bytes_marker(native, &native_transport);
+    let (suffix, suffix_fixed) = tokenization.tokenize_bytes_marker(native, native_suffix);
     let key = (last, mixed_suffix.to_vec());
     let value = (full, full_fixed, suffix, suffix_fixed);
     if let Some(previous) = result.insert(key, value.clone()) {
@@ -521,9 +522,9 @@ fn record_suffix(
         };
         full_bytes.extend(prefix_native);
         let (prefix_full, prefix_full_fixed) =
-            tokenization.tokenize_bytes_marker(&native, &full_bytes);
+            tokenization.tokenize_bytes_marker(native, &full_bytes);
         let (prefix_suffix, prefix_suffix_fixed) =
-            tokenization.tokenize_bytes_marker(&native, prefix_native);
+            tokenization.tokenize_bytes_marker(native, prefix_native);
         let key = (last, mixed_suffix[..prefix_len].to_vec());
         let value = (
             prefix_full,
@@ -536,7 +537,7 @@ fn record_suffix(
         }
     }
     for split in 1..ordinary_suffix_len {
-        let (prefix, _) = tokenization.tokenize_bytes_marker(&native, &native_suffix[..split]);
+        let (prefix, _) = tokenization.tokenize_bytes_marker(native, &native_suffix[..split]);
         let Some(&split_last) = prefix.last() else {
             continue;
         };
@@ -544,11 +545,11 @@ fn record_suffix(
         let mut full_bytes = native.tok_trie().decode_raw(&[split_last]);
         full_bytes.extend(split_native);
         let (split_full, split_full_fixed) =
-            tokenization.tokenize_bytes_marker(&native, &full_bytes);
+            tokenization.tokenize_bytes_marker(native, &full_bytes);
         // A full canonical retokenization need not preserve split_last. The
         // stock parser then deliberately falls back to split_suffix below.
         let (split_suffix, split_suffix_fixed) =
-            tokenization.tokenize_bytes_marker(&native, split_native);
+            tokenization.tokenize_bytes_marker(native, split_native);
         let split_key = (split_last, mixed_suffix[split..].to_vec());
         let split_value = (
             split_full,
@@ -615,7 +616,7 @@ fn build_choice_token_categories(
     metadata: &[ChoiceTokenMetadata],
 ) -> ChoiceTokenCategories {
     let empty = native.tok_trie().alloc_token_set();
-    let bytes_per_mask = empty.as_slice().len() * std::mem::size_of::<u32>();
+    let bytes_per_mask = std::mem::size_of_val(empty.as_slice());
     let total_bytes = bytes_per_mask.checked_mul(CHOICE_CATEGORY_COUNT + 1);
     if total_bytes.is_none_or(|bytes| bytes > CHOICE_CATEGORY_BYTE_LIMIT) {
         return ChoiceTokenCategories {
@@ -730,6 +731,7 @@ fn record_forced_successors(
 /// Process candidates in ascending token order. With a batch cache, retain the
 /// original mask and materialize only conservative survivors; otherwise reuse
 /// an existing ordered snapshot or construct it only on the fallback path.
+#[allow(clippy::too_many_arguments)]
 fn record_forced_successor_choices(
     native: &TokEnv,
     tokenization: &mut TokenizationCache,
@@ -934,7 +936,7 @@ fn collect_structured_object_witnesses(
                     }
                 }
             }
-            let tokens = tokenization.tokenize_bytes_marker(&native, &forced).0;
+            let tokens = tokenization.tokenize_bytes_marker(native, &forced).0;
             let Some(&token) = tokens.first() else { break };
             let native_result = stock.consume_token(token);
             let mixed_result = mixed.consume_token(token);
@@ -1047,6 +1049,7 @@ fn collect_structured_object_witnesses(
 /// Return the initial state and every bounded direct-token prefix state that
 /// can lead into a `%json` body. Literal-only seeding misses grammars whose
 /// structural body is reachable only after a direct control-marker chain.
+#[allow(clippy::too_many_arguments)]
 fn direct_gen_seed_states(
     native: &TokEnv,
     tokenization: &mut TokenizationCache,
@@ -1109,6 +1112,7 @@ fn direct_gen_seed_states(
 /// first token of a fixed native literal (for example the LF before a closing
 /// direct marker), but never an arbitrary free-text token. Existing direct-tail
 /// limits make incomplete witness collection a preparation error.
+#[allow(clippy::too_many_arguments)]
 fn collect_bounded_direct_witnesses(
     native: &TokEnv,
     tokenization: &mut TokenizationCache,
@@ -1117,7 +1121,7 @@ fn collect_bounded_direct_witnesses(
     direct_ids: &BTreeSet<TokenId>,
     literal_tokens: &BTreeSet<TokenId>,
     limits: &ParserLimits,
-    result: &mut ForcedSuffixMap,
+    mut result: Option<&mut ForcedSuffixMap>,
     mut direct_result: Option<&mut BTreeMap<(TokenId, u32), Vec<TokenId>>>,
     stats: &mut ForcedCollectionStats,
 ) -> Result<()> {
@@ -1143,7 +1147,14 @@ fn collect_bounded_direct_witnesses(
                 }
             }
         }
-        record_suffix(native, tokenization, &mut stock, &mut mixed, result)?;
+        if let Some(result) = result.as_deref_mut() {
+            record_suffix(native, tokenization, &mut stock, &mut mixed, result)?;
+        } else {
+            let _ = stock.compute_ff_bytes();
+            let _ = mixed.compute_ff_bytes();
+            let _ = stock.forced_tokenization_input()?;
+            let _ = mixed.forced_tokenization_input()?;
+        }
         let visit = (
             stock.mask_state_key()?,
             mixed.mask_state_key()?,
@@ -1163,7 +1174,7 @@ fn collect_bounded_direct_witnesses(
 
         let forced = stock.parser_forced_bytes()?;
         if !forced.is_empty() {
-            let tokens = tokenization.tokenize_bytes_marker(&native, &forced).0;
+            let tokens = tokenization.tokenize_bytes_marker(native, &forced).0;
             let Some(&token) = tokens.first() else {
                 anyhow::bail!("recursive direct witness has un-tokenizable forced bytes");
             };
@@ -1442,7 +1453,7 @@ pub fn compile_forced_token_map_with_stats(
             }
         }
     }
-    if recursive_grammar && needs_structured_object_witness(&input) {
+    if recursive_grammar && needs_structured_object_witness(input) {
         collect_structured_object_witnesses(
             &native,
             &mut tokenization,
@@ -1473,7 +1484,7 @@ pub fn compile_forced_token_map_with_stats(
                 &direct_ids,
                 &literal_tokens,
                 mixed_factory.limits(),
-                &mut result,
+                Some(&mut result),
                 None,
                 &mut stats,
             )?;
@@ -1864,7 +1875,7 @@ pub fn compile_direct_mask_map(
     mixed_grammar: GrammarInit,
     limits: &ParserLimits,
     normalize_direct_masks: bool,
-) -> Result<(BTreeMap<(TokenId, u32), Vec<TokenId>>, ForcedSuffixMap)> {
+) -> Result<DirectMaskMaps> {
     use crate::{Matcher, ParserFactory};
     let has_direct_tokens = match &mixed_grammar {
         GrammarInit::Prepared(prepared) => prepared
@@ -1895,6 +1906,7 @@ pub fn compile_direct_mask_map(
     stock_factory.quiet();
     let mut direct_result = BTreeMap::new();
     let mut suffix_result = BTreeMap::new();
+    let canonical_tokenization = mixed_factory.tok_env().tokenize_is_canonical();
     let mut tokenization = TokenizationCache::new();
     if !ids.is_empty() {
         let literal_tokens: BTreeSet<TokenId> = (0..lexer.lexemes.len())
@@ -1922,7 +1934,11 @@ pub fn compile_direct_mask_map(
             &ids,
             &literal_tokens,
             limits,
-            &mut suffix_result,
+            if canonical_tokenization {
+                None
+            } else {
+                Some(&mut suffix_result)
+            },
             Some(&mut direct_result),
             &mut witness_stats,
         )?;
@@ -1977,11 +1993,8 @@ pub fn compile_direct_mask_map(
         if !normalize_direct_masks {
             continue;
         }
-        if model_tokenization {
-            // Keep the initial direct-state metadata above, but do not collect
-            // nested forced-suffix tails that TokenParser cannot consume under
-            // no_forcing. Recursive direct-ID bodies otherwise make this BFS
-            // unbounded even though live DFA masks already provide parity.
+        if model_tokenization || canonical_tokenization {
+            // Live DFA masks and canonical tokenization already provide exact replay.
             continue;
         }
         let mut first_forced_state = true;
@@ -2522,12 +2535,8 @@ mod tests {
             ("<result>{\"value\":1}</bad>", false, false),
         ] {
             for (input, expected) in [(&required, required_valid), (&optional, optional_valid)] {
-                let (mut native, mut mixed, _) = matcher_pair(
-                    input,
-                    byte_words(),
-                    &BytePermutation::identity(),
-                    true,
-                );
+                let (mut native, mut mixed, _) =
+                    matcher_pair(input, byte_words(), &BytePermutation::identity(), true);
                 let tokens = document
                     .bytes()
                     .map(|byte| byte as TokenId)
@@ -2554,8 +2563,7 @@ mod tests {
             .to_string(),
         );
         let permutation = BytePermutation::identity();
-        let (_, _, native_env) =
-            matcher_pair(&input, direct_literal_words(), &permutation, true);
+        let (_, _, native_env) = matcher_pair(&input, direct_literal_words(), &permutation, true);
         let mixed = conjugate_tok_trie(native_env.tok_trie(), &permutation);
         let mixed_env: TokEnv = Arc::new(TestEnv { trie: mixed });
         let mut mixed_factory = ParserFactory::new(
@@ -2578,13 +2586,9 @@ mod tests {
             &permutation,
         )
         .unwrap();
-        let error = compile_forced_token_map_with_stats(
-            &input,
-            native_env,
-            &mixed_factory,
-            prepared,
-        )
-        .unwrap_err();
+        let error =
+            compile_forced_token_map_with_stats(&input, native_env, &mixed_factory, prepared)
+                .unwrap_err();
         assert!(
             error.to_string().contains("forced suffix state cap"),
             "unexpected error: {error}"

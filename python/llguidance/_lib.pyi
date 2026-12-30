@@ -225,25 +225,65 @@ class LLInterpreter:
         """
 
 
+class LLMixedCanonicalizer:
+    def __new__(cls, mixed_artifact: bytes, canonicalizer: bytes) -> "LLMixedCanonicalizer":
+        """Load and validate a model-level canonicalizer without native inputs."""
+
+    @staticmethod
+    def trusted_native(
+        mixed_artifact: bytes,
+        native_tokenizer_json: bytes,
+        permutation: bytes,
+    ) -> "LLMixedCanonicalizer":
+        """Compile the reviewed native components into a mixed-domain program."""
+
+    def to_json(self) -> bytes: ...
+
+    @property
+    def sha256(self) -> str: ...
+
+    def tokenize_bytes_marker(self, data: bytes) -> Tuple[List[int], int]: ...
+
+
 class LLScheme3Env:
     def __new__(
-        cls, mixed_artifact: bytes, *, terminal_policy: str = "canonical"
+        cls,
+        mixed_artifact: bytes,
+        *,
+        canonicalizer: Optional[bytes] = None,
+        terminal_policy: str = "canonical",
     ) -> "LLScheme3Env":
         """
         Load a reusable deployment-side Scheme-3 environment from mixed-artifact JSON.
-        No native tokenizer, original schema, or byte permutation is accepted.
-        terminal_policy="canonical" preserves the direct-oracle tokenizer/generation
-        EOS union. terminal_policy="stock-hf" uses only tokenizer EOS IDs, matching
-        llguidance.hf.from_tokenizer without an EOS override. Other values fail.
-        SHA-256 checks integrity and bindings, not provenance; use trusted distribution.
+        Exact v2 requires its bound model-level canonicalizer. No native tokenizer,
+        original schema, or byte permutation is accepted by this constructor.
         """
+
+    @staticmethod
+    def trusted_native(
+        mixed_artifact: bytes,
+        native_tokenizer_json: bytes,
+        permutation: bytes,
+        *,
+        canonicalizer: Optional[bytes] = None,
+        terminal_policy: str = "canonical",
+    ) -> "LLScheme3Env": ...
 
     @property
     def is_canonical(self) -> bool:
-        """Always false: deployed mixed tokenization is non-canonical."""
+        """Whether native or lazy canonical tokenization is installed."""
+
+    def prepare_lazy_grammar(
+        self,
+        grammar: Union[str, Dict[str, Any]],
+        *,
+        limits: Optional[LLParserLimits] = None,
+    ) -> bytes: ...
 
     def create_matcher(self, prepared_grammar: bytes) -> "LLMatcher":
         """Create an independent matcher without reparsing the mixed artifact."""
+
+    def create_runtime_template(self, prepared_grammar: bytes) -> Any: ...
 
 class LLMatcher:
 
@@ -761,6 +801,28 @@ def prepare_scheme3_grammar(
     The native source tokenizer must match the artifact's source digest.
     All JSON inputs are limited to 64 MiB; permutation must be a 256-byte bijection.
     """
+
+def prepare_scheme3_grammar_lazy(
+    grammar: Union[str, Dict[str, Any]],
+    native_tokenizer_json: bytes,
+    mixed_artifact: bytes,
+    permutation: bytes,
+    canonicalizer: bytes,
+    *,
+    limits: Optional[LLParserLimits] = None,
+) -> bytes:
+    """Trusted exact-v2 compilation using a bound model-level canonicalizer."""
+
+def prepare_scheme3_grammar_tiktoken(
+    grammar: Union[str, Dict[str, Any]],
+    native_spec_json: bytes,
+    tiktoken_model: bytes,
+    mixed_artifact: bytes,
+    permutation: bytes,
+    *,
+    limits: Optional[LLParserLimits] = None,
+) -> bytes:
+    """Compile with a directly loaded native TikToken tokenizer."""
 
 def regex_to_lark(regex: str, use_ascii: str = "d") -> str:
     r"""

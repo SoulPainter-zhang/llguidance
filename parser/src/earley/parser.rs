@@ -1850,14 +1850,12 @@ impl ParserState {
         if !self.tok_env.tok_trie().uses_in_band_special_tokens() {
             let current = self.lexer_state();
             let at_lexeme_start = current.lexer_state == self.curr_row().lexer_start_state;
-            if at_lexeme_start {
-                if !self.token_range_lexemes().is_empty() {
-                    // Direct-ID events are alternatives even without a byte
-                    // regex. Precommitting a unique data byte would discard
-                    // those out-of-band branches before the mask can use them.
-                    // Once an ordinary prefix is consumed, suffix forcing resumes.
-                    return None;
-                }
+            if at_lexeme_start && !self.token_range_lexemes().is_empty() {
+                // Direct-ID events are alternatives even without a byte
+                // regex. Precommitting a unique data byte would discard
+                // those out-of-band branches before the mask can use them.
+                // Once an ordinary prefix is consumed, suffix forcing resumes.
+                return None;
             }
         }
         if self.is_accepting() {
