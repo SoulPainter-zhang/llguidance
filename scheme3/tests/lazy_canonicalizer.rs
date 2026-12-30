@@ -268,7 +268,11 @@ fn glm_split_and_ignore_merges_match_native_hf_token_ids() {
         let native_json = serde_json::to_vec(&native).unwrap();
         let mut envelope = toy_envelope(&native_json, &permutation);
         envelope["payload"]["bpe_ignore_merges"] = json!(true);
-        for (id, bytes) in [(262, b"12".as_slice()), (263, b"123".as_slice()), (264, b"1234".as_slice())] {
+        for (id, bytes) in [
+            (262, b"12".as_slice()),
+            (263, b"123".as_slice()),
+            (264, b"1234".as_slice()),
+        ] {
             envelope["payload"]["ordinary_vocab"]
                 .as_array_mut()
                 .unwrap()

@@ -16,6 +16,7 @@ exclude = ["derivre"]
 # just exclude python_ext since it doesn't build without maturin
 default-members = [
     "parser",
+    "scheme3",
     "sample_parser",
     "json_stats",
     "json_schema_test_suite",
