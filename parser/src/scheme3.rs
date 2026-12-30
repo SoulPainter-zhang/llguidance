@@ -1117,7 +1117,7 @@ fn collect_bounded_direct_witnesses(
     direct_ids: &BTreeSet<TokenId>,
     literal_tokens: &BTreeSet<TokenId>,
     limits: &ParserLimits,
-    result: &mut ForcedSuffixMap,
+    mut result: Option<&mut ForcedSuffixMap>,
     mut direct_result: Option<&mut BTreeMap<(TokenId, u32), Vec<TokenId>>>,
     stats: &mut ForcedCollectionStats,
 ) -> Result<()> {
@@ -1143,7 +1143,14 @@ fn collect_bounded_direct_witnesses(
                 }
             }
         }
-        record_suffix(native, tokenization, &mut stock, &mut mixed, result)?;
+        if let Some(result) = result.as_deref_mut() {
+            record_suffix(native, tokenization, &mut stock, &mut mixed, result)?;
+        } else {
+            let _ = stock.compute_ff_bytes();
+            let _ = mixed.compute_ff_bytes();
+            let _ = stock.forced_tokenization_input()?;
+            let _ = mixed.forced_tokenization_input()?;
+        }
         let visit = (
             stock.mask_state_key()?,
             mixed.mask_state_key()?,
@@ -1473,7 +1480,7 @@ pub fn compile_forced_token_map_with_stats(
                 &direct_ids,
                 &literal_tokens,
                 mixed_factory.limits(),
-                &mut result,
+                Some(&mut result),
                 None,
                 &mut stats,
             )?;
@@ -1895,6 +1902,7 @@ pub fn compile_direct_mask_map(
     stock_factory.quiet();
     let mut direct_result = BTreeMap::new();
     let mut suffix_result = BTreeMap::new();
+    let canonical_tokenization = mixed_factory.tok_env().tokenize_is_canonical();
     let mut tokenization = TokenizationCache::new();
     if !ids.is_empty() {
         let literal_tokens: BTreeSet<TokenId> = (0..lexer.lexemes.len())
@@ -1922,7 +1930,11 @@ pub fn compile_direct_mask_map(
             &ids,
             &literal_tokens,
             limits,
-            &mut suffix_result,
+            if canonical_tokenization {
+                None
+            } else {
+                Some(&mut suffix_result)
+            },
             Some(&mut direct_result),
             &mut witness_stats,
         )?;
@@ -1977,11 +1989,8 @@ pub fn compile_direct_mask_map(
         if !normalize_direct_masks {
             continue;
         }
-        if model_tokenization {
-            // Keep the initial direct-state metadata above, but do not collect
-            // nested forced-suffix tails that TokenParser cannot consume under
-            // no_forcing. Recursive direct-ID bodies otherwise make this BFS
-            // unbounded even though live DFA masks already provide parity.
+        if model_tokenization || canonical_tokenization {
+            // Live DFA masks and canonical tokenization already provide exact replay.
             continue;
         }
         let mut first_forced_state = true;

@@ -14,9 +14,11 @@ base64 = "0.22.1"
 serde = "1.0.219"
 serde_json = "1.0.140"
 fancy-regex = "0.13.0"
+unicode-normalization-alignments = "0.1.12"
 
 [dev-dependencies]
 rand = { workspace = true }
+sha2 = "0.10"
 tokenizers = { version = "0.23.2", default-features = false, features = [
     "unstable_wasm",
     "fancy-regex",

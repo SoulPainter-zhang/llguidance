@@ -7,12 +7,14 @@ from ._lib import (
     LLExecutor,
     LLInterpreter,
     LLMatcher,
+    LLMixedCanonicalizer,
     LLParserLimits,
     LLScheme3Env,
     LLTokenizer,
     RegexCompiler,
     get_version,
     prepare_scheme3_grammar,
+    prepare_scheme3_grammar_lazy,
     prepare_scheme3_grammar_tiktoken,
     regex_to_lark,
 )
@@ -24,6 +26,7 @@ __version__ = _pkg_version("llguidance")
 __all__ = [
     "LLTokenizer",
     "LLMatcher",
+    "LLMixedCanonicalizer",
     "LLScheme3Env",
     "LLInterpreter",
     "LLExecutor",
@@ -38,6 +41,7 @@ __all__ = [
     "regex_to_lark",
     "get_version",
     "prepare_scheme3_grammar",
+    "prepare_scheme3_grammar_lazy",
     "prepare_scheme3_grammar_tiktoken",
     "__version__",
 ]

@@ -1,6 +1,7 @@
 //! Centralized byte-conjugation support and differential verification.
 
 pub mod artifact;
+mod canonicalizer;
 mod deployment;
 mod json;
 
@@ -12,6 +13,7 @@ pub use artifact::{
     canonical_payload_digest, load_trusted_permutation, permutation_commitment, ArtifactBinding,
     MixedArtifact, MixedTokenizerEnv, PreparedMixedGrammar, Scheme3TerminalPolicy,
 };
+pub use canonicalizer::{CanonicalTokenization, MixedCanonicalizer, MIXED_CANONICALIZER_FORMAT};
 pub use deployment::{
     DeploymentGrammarArtifact, MIXED_PREPARED_GRAMMAR_FORMAT, MIXED_RELAXED_PREPARED_GRAMMAR_FORMAT,
 };
