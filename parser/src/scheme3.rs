@@ -2535,12 +2535,8 @@ mod tests {
             ("<result>{\"value\":1}</bad>", false, false),
         ] {
             for (input, expected) in [(&required, required_valid), (&optional, optional_valid)] {
-                let (mut native, mut mixed, _) = matcher_pair(
-                    input,
-                    byte_words(),
-                    &BytePermutation::identity(),
-                    true,
-                );
+                let (mut native, mut mixed, _) =
+                    matcher_pair(input, byte_words(), &BytePermutation::identity(), true);
                 let tokens = document
                     .bytes()
                     .map(|byte| byte as TokenId)
@@ -2567,8 +2563,7 @@ mod tests {
             .to_string(),
         );
         let permutation = BytePermutation::identity();
-        let (_, _, native_env) =
-            matcher_pair(&input, direct_literal_words(), &permutation, true);
+        let (_, _, native_env) = matcher_pair(&input, direct_literal_words(), &permutation, true);
         let mixed = conjugate_tok_trie(native_env.tok_trie(), &permutation);
         let mixed_env: TokEnv = Arc::new(TestEnv { trie: mixed });
         let mut mixed_factory = ParserFactory::new(
@@ -2591,13 +2586,9 @@ mod tests {
             &permutation,
         )
         .unwrap();
-        let error = compile_forced_token_map_with_stats(
-            &input,
-            native_env,
-            &mixed_factory,
-            prepared,
-        )
-        .unwrap_err();
+        let error =
+            compile_forced_token_map_with_stats(&input, native_env, &mixed_factory, prepared)
+                .unwrap_err();
         assert!(
             error.to_string().contains("forced suffix state cap"),
             "unexpected error: {error}"
