@@ -476,7 +476,10 @@ fn parse_components(native: &Value, permutation: &BytePermutation) -> Result<Par
         anyhow::bail!("unsupported native Split pattern or behavior");
     };
     let (normalizer, trim_offsets) = if kind == GLM_PROGRAM {
-        ensure!(normalizer.is_null(), "GLM canonicalizer requires no normalizer");
+        ensure!(
+            normalizer.is_null(),
+            "GLM canonicalizer requires no normalizer"
+        );
         (NormalizerProgram::None {}, true)
     } else {
         ensure!(
