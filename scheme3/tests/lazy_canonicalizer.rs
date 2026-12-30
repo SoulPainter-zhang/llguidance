@@ -238,6 +238,92 @@ fn qwen36_split_matches_native_hf_token_ids() {
 }
 
 #[test]
+fn glm_split_and_ignore_merges_match_native_hf_token_ids() {
+    const PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+    for permutation in [identity(), reverse()] {
+        let mut native: Value = serde_json::from_slice(&native_tokenizer_json()).unwrap();
+        native["normalizer"] = Value::Null;
+        native["pre_tokenizer"] = json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": PATTERN},
+                    "behavior": "Isolated",
+                    "invert": false
+                },
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": false,
+                    "trim_offsets": true,
+                    "use_regex": false
+                }
+            ]
+        });
+        native["model"]["ignore_merges"] = json!(true);
+        for (spelling, id) in [("12", 262), ("123", 263), ("1234", 264)] {
+            native["model"]["vocab"][spelling] = json!(id);
+        }
+        let native_json = serde_json::to_vec(&native).unwrap();
+        let mut envelope = toy_envelope(&native_json, &permutation);
+        envelope["payload"]["bpe_ignore_merges"] = json!(true);
+        for (id, bytes) in [
+            (262, b"12".as_slice()),
+            (263, b"123".as_slice()),
+            (264, b"1234".as_slice()),
+        ] {
+            envelope["payload"]["ordinary_vocab"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!([id, BASE64.encode(permutation.map_bytes(bytes))]));
+        }
+        rehash(&mut envelope);
+        let artifact = MixedArtifact::from_value(envelope).unwrap();
+        let native = ByteTokenizer::from_json_bytes(&native_json)
+            .unwrap()
+            .into_tok_env(None)
+            .unwrap();
+        let canonicalizer =
+            MixedCanonicalizer::from_native_tokenizer_json(&native_json, &artifact, &permutation)
+                .unwrap();
+        let raw = canonicalizer.to_json().unwrap();
+        let document: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(document["program"]["kind"], "glm-split-bytelevel-bpe-v1");
+        let canonicalizer = MixedCanonicalizer::from_json_slice(&raw, &artifact).unwrap();
+
+        for text in [
+            "hello world",
+            "I'm you're they'll we'd it's",
+            "0 1 12 123 1234 12345 123456 1234567",
+            "{\"name\":\"value\",\"count\":12345}",
+            "  spaces  \n\nnext\tline  x",
+            "中文混合 English 1234",
+            "é e\u{301} Å A\u{30a}",
+        ] {
+            let native_bytes = text.as_bytes();
+            let mixed = permutation.map_bytes(native_bytes);
+            let actual = canonicalizer.tokenize_bytes_marker(&mixed).unwrap();
+            assert_eq!(
+                actual.token_ids,
+                native.tokenize_bytes(native_bytes),
+                "text: {text:?}"
+            );
+            assert_eq!(actual.num_fixed, 0);
+        }
+        for native_bytes in [b"\xffa".as_slice(), b"a\xc0\xaf", b"\xe2\x82"] {
+            let mixed = permutation.map_bytes(native_bytes);
+            let actual = canonicalizer.tokenize_bytes_marker(&mixed).unwrap();
+            assert_eq!(
+                actual.token_ids,
+                native.tokenize_bytes(native_bytes),
+                "native bytes: {native_bytes:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn canonicalizer_rejects_unsupported_components_and_bad_bindings() {
     let permutation = reverse();
     let (native_json, artifact, _) = fixture(&permutation);

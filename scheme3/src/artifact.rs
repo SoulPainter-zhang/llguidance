@@ -872,6 +872,10 @@ impl MixedArtifact {
         }
     }
 
+    pub(crate) fn bpe_ignore_merges(&self) -> bool {
+        self.inner.bpe_ignore_merges
+    }
+
     pub(crate) fn mixed_trie(&self) -> Result<Arc<TokTrie>> {
         Ok(self.clone().into_env()?.trie)
     }

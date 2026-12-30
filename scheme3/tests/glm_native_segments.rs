@@ -3,7 +3,7 @@
 use std::{env, fs, path::PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use llguidance_scheme3::{load_trusted_permutation, MixedArtifact};
+use llguidance_scheme3::{load_trusted_permutation, MixedArtifact, MixedCanonicalizer};
 use serde_json::json;
 use tokenizers::{Model, Tokenizer};
 
@@ -123,12 +123,50 @@ fn run_profile(root: PathBuf) -> Result<()> {
         }
         check_segment(&native, &artifact, &permutation, &raw)?;
     }
+    let canonicalizer =
+        MixedCanonicalizer::from_native_tokenizer_json(&source_bytes, &artifact, &permutation)?;
+    let canonicalizer_json = canonicalizer.to_json()?;
+    let canonicalizer = MixedCanonicalizer::from_json_slice(&canonicalizer_json, &artifact)?;
+    let native_env = artifact
+        .bind_native_tokenizer_json(&source_bytes, &permutation)?
+        .canonical_native_env()?;
+    for text in [
+        "hello world",
+        "I'm you're they'll we'd it's",
+        "0 1 12 123 1234 12345 123456 1234567",
+        "{\"name\":\"value\",\"count\":12345}",
+        "  spaces  \n\nnext\tline  x",
+        "中文混合 English 1234",
+        "é e\u{301} Å A\u{30a}",
+        "\u{2003}\u{3000}\u{2028}unicode whitespace",
+    ] {
+        let native_bytes = text.as_bytes();
+        let actual = canonicalizer.tokenize_bytes_marker(&permutation.map_bytes(native_bytes))?;
+        ensure!(
+            actual.token_ids == native_env.tokenize_bytes(native_bytes),
+            "GLM lazy full tokenization mismatch: {text:?}"
+        );
+        ensure!(actual.num_fixed == 0);
+    }
+    for native_bytes in [
+        b"\xffa".as_slice(),
+        b"a\xc0\xaf",
+        b"\xe2\x82",
+        b"valid \xe2\x82\xac invalid \xed\xa0\x80 tail",
+    ] {
+        let actual = canonicalizer.tokenize_bytes_marker(&permutation.map_bytes(native_bytes))?;
+        ensure!(
+            actual.token_ids == native_env.tokenize_bytes(native_bytes),
+            "GLM lazy invalid UTF-8 mismatch: {native_bytes:?}"
+        );
+    }
     let report = json!({
         "status": "PASS",
         "profile": root.file_name().unwrap().to_string_lossy(),
         "ordinary_vocab": ordinary_vocab,
         "one_two_byte_segments": one_two,
         "random_segments": 25_000,
+        "lazy_full_tokenization": true,
         "effective_source_binding": true,
         "source_mutation_rejected": true,
         "artifact_digest_mutation_rejected": true,

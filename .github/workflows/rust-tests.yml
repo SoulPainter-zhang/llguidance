@@ -32,6 +32,9 @@ jobs:
     - name: Build
       run: cargo build --locked ${{ inputs.profile == 'release' && '--release' || '' }}
 
+    - name: Test lazy canonicalizer
+      run: cargo nextest run --profile ci -p llguidance_scheme3 --test lazy_canonicalizer ${{ inputs.profile == 'release' && '--release' || '' }}
+
     - name: Test
       run: cargo nextest run --profile ci ${{ inputs.profile == 'release' && '--release' || '' }}
 

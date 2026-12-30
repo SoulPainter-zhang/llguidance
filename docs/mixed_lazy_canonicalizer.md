@@ -51,8 +51,9 @@ program {
 
 - `bytelevel-bpe-v1`：无 normalizer 的 plain HF ByteLevel BPE。
 - `qwen3-nfc-split-bytelevel-bpe-v1`：Qwen3/Qwen3.6 的 NFC、七分支 Split regex 和最终 plain ByteLevel。Qwen3.6 变体在字母与符号分支额外覆盖 `\p{M}` 组合符，两种完整 pattern 分别严格匹配。
+- `glm-split-bytelevel-bpe-v1`：GLM5.2/GLM5.3（包括使用同一 tokenizer 的 Flash 变体）的无 normalizer、七分支 Split regex 和最终 ByteLevel。数字分支为 `\p{N}{1,3}`，ByteLevel 使用 `trim_offsets=true`；BPE `ignore_merges=true` 沿用 `MixedArtifact::encode_segment()` 的整词优先、未命中时回退 merges 语义。
 
-Qwen3 regex 在原字节域构造后按可信 permutation 共轭。`\s+(?!\S)` 由版本化 `TrailingWhitespace` 模式执行，避免把 Unicode lookahead 直接施加到 mixed bytes。NFC 使用 mixed UTF-8 分解/组合表；部署程序不包含原 Unicode 字符串或置换表。
+Qwen3 与 GLM regex 均在原字节域构造后按可信 permutation 共轭。`\s+(?!\S)` 由版本化 `TrailingWhitespace` 模式执行，避免把 Unicode lookahead 直接施加到 mixed bytes。NFC 使用 mixed UTF-8 分解/组合表；部署程序不包含原 Unicode 字符串或置换表。编译时严格校验 native tokenizer 与 artifact 的 `ignore_merges` 标志一致，避免两侧采用不同 BPE 语义。
 
 mixed 输入先按共轭 UTF-8 分类表切分合法与非法序列。合法序列执行 NFC、Split 和 BPE；非法 UTF-8 使用 mixed trie 的 greedy fallback，与现有 native byte tokenizer 的非法字节行为做差分验证。
 
@@ -129,6 +130,7 @@ TikToken 继续使用 `trusted_tiktoken()`、`prepare_scheme3_grammar_tiktoken()
 
 - toy simple ByteLevel BPE：identity/reverse permutation 下 native/lazy token IDs 一致；
 - toy Qwen3.6 NFC + Split + ByteLevel：identity/reverse permutation 下，contraction、组合符、NFC、Hangul、JSON 和空白文本的 native/lazy 完整 token IDs 一致；
+- toy GLM Split + ByteLevel + `ignore_merges`：identity/reverse permutation 下，连续数字、contraction、JSON、空白、中文、组合符和非法 UTF-8 的 native/lazy 完整 token IDs 一致，并覆盖 canonicalizer JSON round-trip；
 - exact v2：无 native、无 forced map 部署成功，trusted/deployed 逐步 mask 和 fast-forward 一致；
 - direct/special 回归：`<[261]> "ab"` 保留 direct mask、不产生 forced map，special ID 与普通正文逐 token 回放并最终 accepting；
 - 真实 Qwen3 structural-tag：`` direct trigger 后接 JSON schema，direct map 为 1 条，回放 IDs 为 `[151644, 4913, 957, 788, 16, 92]`，与原生 HF 一致并最终 accepting；
@@ -138,4 +140,4 @@ TikToken 继续使用 `trusted_tiktoken()`、`prepare_scheme3_grammar_tiktoken()
 - 完整 `json_nested`：lgram v2 为 `701,786 B`，同进程后续编译约 `48.982 ms`；
 - 三者均无 `forced_state_map`。
 
-这些数字来自本机 Qwen3-0.6B 资产，不是 Qwen3.6-27B 或 NPU 结果。27B 资产、完整 vLLM 集中式服务、LWD V1/V2、MTP、边云 replay 和黄区请求矩阵仍需目标环境验证。
+这些数字来自本机 Qwen3-0.6B 资产，不是 Qwen3.6-27B 或 NPU 结果。真实 GLM5.2/5.3 资产已有 `glm_native_segments` 差分入口，覆盖完整 lazy tokenization，但仍需在目标资产环境执行。27B 资产、完整 vLLM 集中式服务、LWD V1/V2、MTP、边云 replay 和黄区请求矩阵仍需目标环境验证。
