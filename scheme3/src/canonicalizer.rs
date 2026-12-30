@@ -47,6 +47,17 @@ const QWEN3_36_BRANCHES: [&str; 7] = [
     r"\s+",
     r"\s+",
 ];
+const GLM_PROGRAM: &str = "glm-split-bytelevel-bpe-v1";
+const GLM_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const GLM_BRANCHES: [&str; 7] = [
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
+    r"[^\r\n\p{L}\p{N}]?\p{L}+",
+    r"\p{N}{1,3}",
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*",
+    r"\s*[\r\n]+",
+    r"\s+",
+    r"\s+",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalTokenization {
@@ -137,7 +148,7 @@ impl MixedCanonicalizer {
         artifact.verify_source_file(source_name, native_tokenizer_json)?;
         artifact.verify_permutation(permutation)?;
         let native = parse_json_slice(native_tokenizer_json)?;
-        validate_bpe_model(&native)?;
+        validate_bpe_model(&native, artifact.bpe_ignore_merges())?;
         let (kind, normalizer, roots, modes) = parse_components(&native, permutation)?;
         let program = CanonicalizerProgram {
             kind: kind.to_string(),
@@ -189,7 +200,9 @@ impl MixedCanonicalizer {
     ) -> Result<Self> {
         let program = &document.program;
         ensure!(
-            program.kind == SIMPLE_PROGRAM || program.kind == QWEN3_PROGRAM,
+            program.kind == SIMPLE_PROGRAM
+                || program.kind == QWEN3_PROGRAM
+                || program.kind == GLM_PROGRAM,
             "unsupported mixed canonicalizer program"
         );
         ensure!(
@@ -216,6 +229,20 @@ impl MixedCanonicalizer {
                             == 1
                         && matches!(program.split_modes[5], SplitMode::TrailingWhitespace),
                     "invalid Qwen3 canonicalizer program"
+                );
+            }
+            GLM_PROGRAM => {
+                ensure!(
+                    matches!(program.normalizer, NormalizerProgram::None {})
+                        && program.split_roots.len() == GLM_BRANCHES.len()
+                        && program
+                            .split_modes
+                            .iter()
+                            .filter(|mode| matches!(mode, SplitMode::TrailingWhitespace))
+                            .count()
+                            == 1
+                        && matches!(program.split_modes[5], SplitMode::TrailingWhitespace),
+                    "invalid GLM canonicalizer program"
                 );
             }
             _ => unreachable!(),
@@ -352,7 +379,7 @@ impl MixedCanonicalizer {
     }
 }
 
-fn validate_bpe_model(native: &Value) -> Result<()> {
+fn validate_bpe_model(native: &Value, artifact_ignore_merges: bool) -> Result<()> {
     let model = native
         .get("model")
         .and_then(Value::as_object)
@@ -360,6 +387,15 @@ fn validate_bpe_model(native: &Value) -> Result<()> {
     ensure!(
         model.get("type").and_then(Value::as_str) == Some("BPE"),
         "mixed canonicalizer requires a BPE model"
+    );
+    let native_ignore_merges = match model.get("ignore_merges") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => anyhow::bail!("native BPE ignore_merges must be a boolean"),
+    };
+    ensure!(
+        native_ignore_merges == artifact_ignore_merges,
+        "native tokenizer/artifact BPE ignore_merges mismatch"
     );
     ensure!(
         model.get("dropout").is_none_or(Value::is_null)
@@ -380,10 +416,6 @@ fn validate_bpe_model(native: &Value) -> Result<()> {
                 .unwrap_or(false)
             && !model
                 .get("byte_fallback")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            && !model
-                .get("ignore_merges")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         "unsupported native BPE options"
@@ -414,12 +446,6 @@ fn parse_components(native: &Value, permutation: &BytePermutation) -> Result<Par
             vec![],
         ));
     }
-    ensure!(
-        normalizer.as_object().is_some_and(|value| {
-            value.len() == 1 && value.get("type").and_then(Value::as_str) == Some("NFC")
-        }),
-        "unsupported native normalizer"
-    );
     let sequence = pre_tokenizer
         .as_object()
         .filter(|value| value.get("type").and_then(Value::as_str) == Some("Sequence"))
@@ -430,26 +456,40 @@ fn parse_components(native: &Value, permutation: &BytePermutation) -> Result<Par
     let split = sequence[0]
         .as_object()
         .filter(|value| value.get("type").and_then(Value::as_str) == Some("Split"))
-        .ok_or_else(|| anyhow::anyhow!("Qwen3 canonicalizer requires Split pre-tokenizer"))?;
+        .ok_or_else(|| anyhow::anyhow!("native canonicalizer requires Split pre-tokenizer"))?;
     ensure!(
         split.get("behavior").and_then(Value::as_str) == Some("Isolated")
             && split.get("invert").and_then(Value::as_bool) == Some(false),
-        "unsupported Qwen3 Split pattern or behavior"
+        "unsupported native Split pattern or behavior"
     );
     let pattern = split
         .get("pattern")
         .and_then(|pattern| pattern.get("Regex"))
         .and_then(Value::as_str);
-    let branches = if pattern == Some(QWEN3_PATTERN) {
-        &QWEN3_BRANCHES
+    let (kind, branches) = if pattern == Some(QWEN3_PATTERN) {
+        (QWEN3_PROGRAM, &QWEN3_BRANCHES)
     } else if pattern == Some(QWEN3_36_PATTERN) {
-        &QWEN3_36_BRANCHES
+        (QWEN3_PROGRAM, &QWEN3_36_BRANCHES)
+    } else if pattern == Some(GLM_PATTERN) {
+        (GLM_PROGRAM, &GLM_BRANCHES)
     } else {
-        anyhow::bail!("unsupported Qwen3 Split pattern or behavior");
+        anyhow::bail!("unsupported native Split pattern or behavior");
+    };
+    let (normalizer, trim_offsets) = if kind == GLM_PROGRAM {
+        ensure!(normalizer.is_null(), "GLM canonicalizer requires no normalizer");
+        (NormalizerProgram::None {}, true)
+    } else {
+        ensure!(
+            normalizer.as_object().is_some_and(|value| {
+                value.len() == 1 && value.get("type").and_then(Value::as_str) == Some("NFC")
+            }),
+            "Qwen3 canonicalizer requires NFC normalizer"
+        );
+        (compile_nfc(permutation), false)
     };
     ensure!(
-        is_plain_bytelevel(&sequence[1]),
-        "Qwen3 canonicalizer requires final plain ByteLevel"
+        is_bytelevel(&sequence[1], trim_offsets),
+        "native canonicalizer requires final plain ByteLevel"
     );
     let mut builder = RegexBuilder::new();
     let roots = branches
@@ -468,24 +508,23 @@ fn parse_components(native: &Value, permutation: &BytePermutation) -> Result<Par
         SplitMode::Longest,
     ]
     .to_vec();
-    Ok((
-        QWEN3_PROGRAM,
-        compile_nfc(permutation),
-        (builder.export_wire(), roots),
-        modes,
-    ))
+    Ok((kind, normalizer, (builder.export_wire(), roots), modes))
 }
 
-fn is_plain_bytelevel(value: &Value) -> bool {
+fn is_bytelevel(value: &Value, trim_offsets: bool) -> bool {
     value.as_object().is_some_and(|object| {
         object.get("type").and_then(Value::as_str) == Some("ByteLevel")
             && object.get("add_prefix_space").and_then(Value::as_bool) == Some(false)
-            && object.get("trim_offsets").and_then(Value::as_bool) == Some(false)
+            && object.get("trim_offsets").and_then(Value::as_bool) == Some(trim_offsets)
             && !object
                 .get("use_regex")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
     })
+}
+
+fn is_plain_bytelevel(value: &Value) -> bool {
+    is_bytelevel(value, false)
 }
 
 fn compile_nfc(permutation: &BytePermutation) -> NormalizerProgram {
