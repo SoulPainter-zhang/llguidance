@@ -3,7 +3,6 @@
 use std::{env, fs, path::PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use llguidance::toktrie::TokenizerEnv;
 use llguidance_scheme3::{load_trusted_permutation, MixedArtifact, MixedCanonicalizer};
 use serde_json::json;
 use tokenizers::{Model, Tokenizer};
