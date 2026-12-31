@@ -58,6 +58,20 @@ const GLM_BRANCHES: [&str; 7] = [
     r"\s+",
     r"\s+",
 ];
+const DEEPSEEK_V41_PROGRAM: &str = "deepseek-v41-split-bytelevel-bpe-v1";
+const DEEPSEEK_V41_NUMBER_PATTERN: &str = r"\p{N}{1,3}";
+const DEEPSEEK_V41_CJK_PATTERN: &str = r"[一-鿿぀-ヿ゠-ヿ]+";
+const DEEPSEEK_V41_WORD_PATTERN: &str = r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##;
+const DEEPSEEK_V41_BRANCHES: [&str; 8] = [
+    DEEPSEEK_V41_NUMBER_PATTERN,
+    DEEPSEEK_V41_CJK_PATTERN,
+    r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+"##,
+    r"[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+",
+    r" ?[\p{P}\p{S}]+[\r\n]*",
+    r"\s*[\r\n]+",
+    r"\s+",
+    r"\s+",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalTokenization {
@@ -202,7 +216,8 @@ impl MixedCanonicalizer {
         ensure!(
             program.kind == SIMPLE_PROGRAM
                 || program.kind == QWEN3_PROGRAM
-                || program.kind == GLM_PROGRAM,
+                || program.kind == GLM_PROGRAM
+                || program.kind == DEEPSEEK_V41_PROGRAM,
             "unsupported mixed canonicalizer program"
         );
         ensure!(
@@ -243,6 +258,20 @@ impl MixedCanonicalizer {
                             == 1
                         && matches!(program.split_modes[5], SplitMode::TrailingWhitespace),
                     "invalid GLM canonicalizer program"
+                );
+            }
+            DEEPSEEK_V41_PROGRAM => {
+                ensure!(
+                    matches!(program.normalizer, NormalizerProgram::None {})
+                        && program.split_roots.len() == DEEPSEEK_V41_BRANCHES.len()
+                        && program
+                            .split_modes
+                            .iter()
+                            .filter(|mode| matches!(mode, SplitMode::TrailingWhitespace))
+                            .count()
+                            == 1
+                        && matches!(program.split_modes[6], SplitMode::TrailingWhitespace),
+                    "invalid DeepSeek V4.1 canonicalizer program"
                 );
             }
             _ => unreachable!(),
@@ -451,8 +480,14 @@ fn parse_components(native: &Value, permutation: &BytePermutation) -> Result<Par
         .filter(|value| value.get("type").and_then(Value::as_str) == Some("Sequence"))
         .and_then(|value| value.get("pretokenizers"))
         .and_then(Value::as_array)
-        .filter(|value| value.len() == 2)
         .ok_or_else(|| anyhow::anyhow!("unsupported native pre-tokenizer sequence"))?;
+    if sequence.len() == 4 {
+        return parse_deepseek_v41_components(sequence, normalizer, permutation);
+    }
+    ensure!(
+        sequence.len() == 2,
+        "unsupported native pre-tokenizer sequence"
+    );
     let split = sequence[0]
         .as_object()
         .filter(|value| value.get("type").and_then(Value::as_str) == Some("Split"))
@@ -512,6 +547,65 @@ fn parse_components(native: &Value, permutation: &BytePermutation) -> Result<Par
     ]
     .to_vec();
     Ok((kind, normalizer, (builder.export_wire(), roots), modes))
+}
+
+fn parse_deepseek_v41_components(
+    sequence: &[Value],
+    normalizer: &Value,
+    permutation: &BytePermutation,
+) -> Result<ParsedComponents> {
+    ensure!(
+        normalizer.as_object().is_some_and(|value| {
+            value.len() == 2
+                && value.get("type").and_then(Value::as_str) == Some("Sequence")
+                && value
+                    .get("normalizers")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+        }),
+        "DeepSeek V4.1 canonicalizer requires an identity Sequence normalizer"
+    );
+    for (value, expected) in sequence[..3].iter().zip([
+        DEEPSEEK_V41_NUMBER_PATTERN,
+        DEEPSEEK_V41_CJK_PATTERN,
+        DEEPSEEK_V41_WORD_PATTERN,
+    ]) {
+        let split = value
+            .as_object()
+            .filter(|value| value.get("type").and_then(Value::as_str) == Some("Split"))
+            .ok_or_else(|| {
+                anyhow::anyhow!("DeepSeek V4.1 canonicalizer requires Split pre-tokenizers")
+            })?;
+        ensure!(
+            split.get("behavior").and_then(Value::as_str) == Some("Isolated")
+                && split.get("invert").and_then(Value::as_bool) == Some(false)
+                && split
+                    .get("pattern")
+                    .and_then(|pattern| pattern.get("Regex"))
+                    .and_then(Value::as_str)
+                    == Some(expected),
+            "unsupported DeepSeek V4.1 Split pattern or behavior"
+        );
+    }
+    ensure!(
+        is_bytelevel(&sequence[3], true),
+        "DeepSeek V4.1 canonicalizer requires final plain ByteLevel"
+    );
+    let mut builder = RegexBuilder::new();
+    let roots = DEEPSEEK_V41_BRANCHES
+        .iter()
+        .map(|pattern| builder.mk_regex(pattern))
+        .collect::<Result<Vec<_>>>()?;
+    let (builder, roots) = builder.conjugate_bytes(&roots, permutation.forward())?;
+    let roots = roots.into_iter().map(|root| root.as_u32()).collect();
+    let mut modes = [SplitMode::Longest; DEEPSEEK_V41_BRANCHES.len()];
+    modes[6] = SplitMode::TrailingWhitespace;
+    Ok((
+        DEEPSEEK_V41_PROGRAM,
+        NormalizerProgram::None {},
+        (builder.export_wire(), roots),
+        modes.to_vec(),
+    ))
 }
 
 fn is_bytelevel(value: &Value, trim_offsets: bool) -> bool {
